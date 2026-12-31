@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/slithered
+
+# benchmark artefacts
+/bench/out/
+/crytic-export/
+/bench/prove/out/
+/bench/prove/cache/
+/bench/prove/broadcast/

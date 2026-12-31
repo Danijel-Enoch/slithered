@@ -1,0 +1,90 @@
+namespace slithered.prove
+
+priv fn checks(src: str) -> Report {
+    let u = slithered.parse.file("t.sol", src)
+    run(u, u.contracts[0], Options.standard())
+}
+
+test "prove finds the exact input an assert rules out" {
+    let report = checks("""
+pragma solidity 0.8.24;
+contract T {
+    function check_not_42(uint256 x) public pure { assert(x != 42); }
+}
+""")
+    assert report.checks.len() == 1
+    let only = report.checks[0]
+    assert only.broken
+    assert only.why == "assertion failed"
+    assert only.model.values.len() == 1
+    assert only.model.values[0] == uint.U256.from_u64(42)
+    assert Model.show(only.model) == "x = 42"
+}
+
+test "prove walks through a require to reach the bug" {
+    let report = checks("""
+pragma solidity 0.8.24;
+contract T {
+    function check_window(uint256 x) public pure {
+        require(x > 100);
+        require(x < 200);
+        assert(x != 150);
+    }
+}
+""")
+    let only = report.checks[0]
+    assert only.broken
+    assert only.model.values[0] == uint.U256.from_u64(150)
+}
+
+test "prove reports a sound property as holding" {
+    let report = checks("""
+pragma solidity 0.8.24;
+contract T {
+    function check_sum(uint256 a) public pure {
+        require(a < 100);
+        assert(a + 1 > a);
+    }
+}
+""")
+    let only = report.checks[0]
+    assert !only.broken
+    assert only.paths > 0
+}
+
+test "prove finds an overflow in an unchecked block" {
+    let report = checks("""
+pragma solidity 0.8.24;
+contract T {
+    function check_no_overflow(uint256 x, uint256 y) public pure {
+        unchecked { assert(x + y >= x); }
+    }
+}
+""")
+    let only = report.checks[0]
+    assert only.broken
+}
+
+test "prove finds a storage path that breaks an invariant" {
+    let report = checks("""
+pragma solidity 0.8.24;
+contract T {
+    uint256 public total = 10;
+
+    function check_drain(uint256 amount) public {
+        require(amount <= total);
+        total = total - amount;
+        assert(total > 0);
+    }
+}
+""")
+    let only = report.checks[0]
+    assert only.broken
+    assert only.model.values[0] == uint.U256.from_u64(10)
+}
+
+test "prove ignores functions without the check prefix" {
+    let report = checks("pragma solidity 0.8.24; contract T { function f(uint256 x) public pure { assert(x != 1); } }")
+    assert report.checks.len() == 0
+    assert report.notes.len() == 1
+}

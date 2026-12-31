@@ -1,0 +1,466 @@
+namespace slithered
+
+pub const VERSION: str = "0.1.0"
+
+priv const USAGE: str = """
+slithered — static analysis, fuzzing and bounded symbolic checking for Solidity
+
+usage:
+  slithered detect <path...> [options]         static analysis, like slither
+  slithered fuzz <path...> [options]           property fuzzing, like echidna
+  slithered prove <path...> [options]          symbolic checking, like halmos
+  slithered all <path...> [options]            all three
+
+A path is a .sol file or a directory, which is searched for .sol files.
+  slithered detectors                          list every detector
+  slithered version
+
+shared options:
+  --json                 machine-readable output
+  --contract <name>      only this contract (fuzz, prove)
+  --quiet                only print files that have something to report
+  --exclude-path <a,b>   skip paths containing any of these fragments
+                         (default: node_modules, lib/forge-std, /test/, /mocks/)
+
+detect options:
+  --min <severity>       lowest severity to report: informational, optimization,
+                         low, medium, high (default informational)
+  --exclude <a,b,c>      detector names to skip
+  --fail-on <severity>   exit 1 only at or above this severity (default low)
+
+fuzz options:
+  --runs <n>             call sequences to try (default 200)
+  --seq <n>              calls per sequence (default 100)
+  --seed <n>             seed for reproducible runs (default 0)
+  --no-shrink            report the first failing sequence as found
+  --no-assertions        only check echidna_* and invariant_* properties
+
+prove options:
+  --max-paths <n>        path budget per check (default 256)
+  --probes <n>           constant-seeded probes for paths the solver cannot aim at
+                         (default 512)
+
+exit codes: 0 clean, 1 issues found, 2 bad usage or unreadable input
+"""
+
+priv struct Config {
+    priv command: str
+    priv files: Vec<str>
+    priv json: bool
+    priv contract: str
+    priv min: slithered.detect.Severity
+    priv fail_on: slithered.detect.Severity
+    priv exclude: Vec<str>
+    priv runs: u64
+    priv seq: u64
+    priv seed: u64
+    priv shrink: bool
+    priv assertions: bool
+    priv max_paths: u64
+    priv probes: u64
+    priv quiet: bool
+    priv exclude_paths: Vec<str>
+    priv error: str
+}
+
+priv fn Config.empty() -> Config {
+    Config {
+        command: "",
+        files: [],
+        json: false,
+        contract: "",
+        min: .Informational,
+        fail_on: .Low,
+        exclude: [],
+        runs: 200,
+        seq: 100,
+        seed: 0,
+        shrink: true,
+        assertions: true,
+        max_paths: 256,
+        probes: 512,
+        quiet: false,
+        exclude_paths: ["node_modules", "lib/forge-std", "/test/", "/mocks/"],
+        error: "",
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> Config {
+    let cfg = Config.empty()
+    if args.len() == 0 {
+        cfg.command = "help"
+        return cfg
+    }
+    cfg.command = args[0].clone()
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let arg: str = args[i]
+        let next: str = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match arg {
+            "--json" => continue(i + 1),
+            "--quiet" => {
+                cfg.quiet = true
+                continue(i + 1)
+            },
+            "--no-shrink" => {
+                cfg.shrink = false
+                continue(i + 1)
+            },
+            "--no-assertions" => {
+                cfg.assertions = false
+                continue(i + 1)
+            },
+            "-h" | "--help" => {
+                cfg.command = "help"
+                break
+            },
+            "--contract" | "--min" | "--fail-on" | "--exclude" | "--runs" | "--seq"
+            | "--seed" | "--max-paths" | "--probes" | "--exclude-path" => {
+                if next == "" {
+                    cfg.error = "$arg needs a value"
+                    break
+                }
+                take_option(mut cfg, arg, next)
+                if cfg.error != "" { break }
+                continue(i + 2)
+            },
+            _ => {
+                if arg.starts_with("-") {
+                    cfg.error = "unknown option `$arg`"
+                    break
+                }
+                cfg.files.push(arg.clone())
+                continue(i + 1)
+            },
+        }
+    }
+    for i in 1..args.len() {
+        if args[i] == "--json" { cfg.json = true }
+    }
+    cfg
+}
+
+priv fn take_option(mut cfg: Config, name: str, value: str) {
+    match name {
+        "--contract" => cfg.contract = value.clone(),
+        "--exclude" => cfg.exclude = value.split(","),
+        "--exclude-path" => cfg.exclude_paths = value.split(","),
+        "--runs" => cfg.runs = std.num.parse_u64(value) ?? 200,
+        "--seq" => cfg.seq = std.num.parse_u64(value) ?? 100,
+        "--seed" => cfg.seed = std.num.parse_u64(value) ?? 0,
+        "--max-paths" => cfg.max_paths = std.num.parse_u64(value) ?? 256,
+        "--probes" => cfg.probes = std.num.parse_u64(value) ?? 512,
+        "--min" => {
+            let .Some(sev) = slithered.detect.parse_severity(value) else {
+                cfg.error = "unknown severity `$value`"
+                return
+            }
+            cfg.min = sev
+        },
+        "--fail-on" => {
+            let .Some(sev) = slithered.detect.parse_severity(value) else {
+                cfg.error = "unknown severity `$value`"
+                return
+            }
+            cfg.fail_on = sev
+        },
+        _ => (),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let cfg = parse_args(std.os.args())
+    if cfg.error != "" {
+        std.sys.Stdio.eprintln("slithered: ${cfg.error}")
+        std.sys.Stdio.eprintln("run `slithered --help` for usage")
+        return 2
+    }
+    match cfg.command {
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        },
+        "version" | "--version" => {
+            std.sys.Stdio.write_out("slithered $VERSION\n")?
+            return 0
+        },
+        "detectors" => {
+            std.sys.Stdio.write_out(detector_list())?
+            return 0
+        },
+        "detect" | "fuzz" | "prove" | "all" => (),
+        _ => {
+            std.sys.Stdio.eprintln("slithered: unknown command `${cfg.command}`")
+            std.sys.Stdio.eprintln("run `slithered --help` for usage")
+            return 2
+        },
+    }
+    if cfg.files.len() == 0 {
+        std.sys.Stdio.eprintln("slithered: give at least one .sol file or directory")
+        return 2
+    }
+    let sources: Vec<str> = []
+    let unreadable = false
+    for i in 0..cfg.files.len() {
+        let given: str = cfg.files[i]
+        let kind = std.sys.Fs.lstat(given) catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("slithered: cannot read $p")
+                unreadable = true
+                continue
+            },
+        }
+        if kind.kind is .Dir {
+            gather(given, mut sources, cfg, 0)?
+            continue
+        }
+        sources.push(given.clone())
+    }
+    if sources.len() == 0 && !unreadable {
+        std.sys.Stdio.eprintln("slithered: no .sol files found")
+        return 2
+    }
+    let worst: u64 = 0
+    for i in 0..sources.len() {
+        let path: str = sources[i]
+        let src = read_source(path) catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("slithered: cannot read $p")
+                unreadable = true
+                continue
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("slithered: $path is not valid UTF-8")
+                unreadable = true
+                continue
+            },
+        }
+        let u = slithered.parse.file(path, src)
+        let code = handle(cfg, u)?
+        if code > worst { worst = code }
+    }
+    if unreadable { return 2 }
+    worst.to_u8()
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn handle(
+    cfg: Config,
+    u: slithered.ast.Unit,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let code: u64 = 0
+    if cfg.command == "detect" || cfg.command == "all" {
+        code = std.num.max(code, run_detect(cfg, u)?)
+    }
+    if cfg.command == "fuzz" || cfg.command == "all" {
+        code = std.num.max(code, run_fuzz(cfg, u)?)
+    }
+    if cfg.command == "prove" || cfg.command == "all" {
+        code = std.num.max(code, run_prove(cfg, u)?)
+    }
+    code
+}
+
+priv fn run_detect(
+    cfg: Config,
+    u: slithered.ast.Unit,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = slithered.detect.unit(u)
+    let kept: Vec<slithered.detect.Finding> = []
+    let failing = false
+    for i in 0..all.len() {
+        let f = all[i]
+        if f.severity < cfg.min { continue }
+        if excluded(cfg, f.rule) { continue }
+        if f.severity >= cfg.fail_on { failing = true }
+        kept.push(f.clone())
+    }
+    if cfg.json {
+        std.sys.Stdio.write_out(slithered.report.findings_json(u.path, kept))?
+        std.sys.Stdio.write_out("\n")?
+    } else if !cfg.quiet || kept.len() > 0 {
+        std.sys.Stdio.write_out(slithered.report.findings_text(u.path, kept))?
+    }
+    if failing { 1 } else { 0 }
+}
+
+priv fn excluded(cfg: Config, rule: str) -> bool {
+    for i in 0..cfg.exclude.len() {
+        if cfg.exclude[i].trim() == rule { return true }
+    }
+    false
+}
+
+priv fn run_fuzz(
+    cfg: Config,
+    u: slithered.ast.Unit,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let opts = slithered.fuzz.Options.standard()
+    opts.runs = cfg.runs
+    opts.seq_len = cfg.seq
+    opts.seed = cfg.seed
+    opts.shrink = cfg.shrink
+    opts.assertion_mode = cfg.assertions
+    let code: u64 = 0
+    for i in 0..u.contracts.len() {
+        let c = u.contracts[i]
+        if !targetable(cfg, c) { continue }
+        let report = slithered.fuzz.run(u, slithered.ast.Unit.flattened(u, c), opts)
+        if cfg.json {
+            std.sys.Stdio.write_out(slithered.report.fuzz_json(report))?
+            std.sys.Stdio.write_out("\n")?
+        } else {
+            std.sys.Stdio.write_out(slithered.report.fuzz_text(report))?
+        }
+        if report.failures.len() > 0 { code = 1 }
+    }
+    code
+}
+
+priv fn run_prove(
+    cfg: Config,
+    u: slithered.ast.Unit,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let opts = slithered.prove.Options.standard()
+    opts.max_paths = cfg.max_paths
+    opts.probes = cfg.probes
+    opts.seed = cfg.seed
+    let code: u64 = 0
+    for i in 0..u.contracts.len() {
+        let c = u.contracts[i]
+        if !targetable(cfg, c) { continue }
+        let report = slithered.prove.run(u, slithered.ast.Unit.flattened(u, c), opts)
+        if cfg.json {
+            std.sys.Stdio.write_out(slithered.report.prove_json(report))?
+            std.sys.Stdio.write_out("\n")?
+        } else {
+            std.sys.Stdio.write_out(slithered.report.prove_text(report))?
+        }
+        for k in 0..report.checks.len() {
+            if report.checks[k].broken { code = 1 }
+        }
+    }
+    code
+}
+
+priv fn targetable(cfg: Config, c: slithered.ast.Contract) -> bool {
+    if c.kind == "interface" || c.kind == "file" { return false }
+    if cfg.contract == "" { return true }
+    c.name == cfg.contract
+}
+
+/// Collects every `.sol` file under a directory, skipping excluded paths.
+priv fn gather(
+    dir: str,
+    mut out: Vec<str>,
+    cfg: Config,
+    depth: u64,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if depth > 24 { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { path: p, kind } => {
+            std.sys.Stdio.eprintln("slithered: cannot list $p")
+            return
+        },
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let name: str = names[i]
+        if name.starts_with(".") { continue }
+        let path = std.path.join(dir, name)
+        if path_excluded(cfg, path) { continue }
+        let kind = entry_kind(entries, name)
+        if kind is .Dir {
+            gather(path, mut out, cfg, depth + 1)?
+            continue
+        }
+        if name.ends_with(".sol") { out.push(path) }
+    }
+}
+
+priv fn entry_kind(entries: Vec<std.sys.DirEntry>, name: str) -> std.sys.FileKind {
+    for i in 0..entries.len() {
+        if entries[i].name == name { return entries[i].kind }
+    }
+    .Other
+}
+
+priv fn path_excluded(cfg: Config, path: str) -> bool {
+    for i in 0..cfg.exclude_paths.len() {
+        let frag: str = cfg.exclude_paths[i]
+        if frag != "" && path.contains(frag.trim()) { return true }
+    }
+    false
+}
+
+/// Every rule `detect` can report, with its default severity.
+pub fn detector_list() -> str {
+    let s = "slithered detectors\n\n"
+    for i in 0..DETECTORS.len() {
+        let row: str = DETECTORS[i]
+        s.push("  ")
+        s.push(row)
+        s.push("\n")
+    }
+    s
+}
+
+const DETECTORS: [str; 50] = [
+    "reentrancy-eth              High           state written after a value-sending external call",
+    "reentrancy-no-eth           Medium         state written after an external call",
+    "reentrancy-benign           Low            state written after a call, read only here",
+    "reentrancy-events           Low            event emitted after an external call",
+    "reentrancy-unlimited-gas    Informational  state written after a gas-capped transfer",
+    "suicidal                    High           anyone can selfdestruct the contract",
+    "arbitrary-send-eth          High           ether sent to a caller-chosen address",
+    "arbitrary-send-erc20        High           tokens pulled from a caller-chosen address",
+    "controlled-delegatecall     High           delegatecall to an address the caller picks",
+    "unchecked-transfer          High           ERC-20 transfer return value ignored",
+    "uninitialized-state         High           state variable never written",
+    "weak-prng                   High           randomness derived from block data",
+    "msg-value-loop              High           msg.value reused inside a loop",
+    "unprotected-critical-write  High           privileged state written with no access control",
+    "unchecked-lowlevel          Medium         low-level call return value ignored",
+    "unchecked-send              Medium         send() return value ignored",
+    "divide-before-multiply      Medium         division before multiplication loses precision",
+    "incorrect-equality          Medium         strict equality against an ether balance",
+    "tx-origin                   Medium         authorization through tx.origin",
+    "locked-ether                Medium         payable contract with no withdrawal path",
+    "missing-zero-check          Low            address argument stored without a zero check",
+    "timestamp                   Low            comparison depends on block.timestamp",
+    "calls-loop                  Low            external call inside a loop",
+    "shadowing-local             Low            local variable shadows state",
+    "events-access               Low            privileged change emits no event",
+    "unchecked-arithmetic        Low            compiler older than 0.8 wraps silently",
+    "costly-loop                 Informational  storage written inside a loop",
+    "boolean-equal               Informational  boolean compared to a literal",
+    "low-level-calls             Informational  raw call, delegatecall or staticcall",
+    "solc-version                Informational  missing or floating pragma",
+    "unused-state                Informational  private state variable never read",
+    "naming-convention           Informational  name does not follow the Solidity style guide",
+    "shadowing-state             High           state variable shadows one from a base contract",
+    "controlled-array-length     High           array length assigned directly",
+    "uninitialized-storage       High           uninitialized local storage pointer",
+    "encode-packed-collision     High           abi.encodePacked with several dynamic arguments",
+    "constant-function-asm       Medium         a view function contains assembly",
+    "msg-value-in-nonpayable     Medium         msg.value in a function that cannot receive it",
+    "tautology                   Medium         comparison that is always true or always false",
+    "events-maths                Low            numeric parameter changed with no event",
+    "incorrect-modifier          Low            modifier never reaches the function body",
+    "shadowing-builtin           Low            name shadows a Solidity built-in",
+    "assembly                    Informational  inline assembly",
+    "deprecated-standards        Informational  deprecated Solidity construct",
+    "dead-code                   Informational  internal function nothing calls",
+    "unindexed-event-address     Informational  event address parameter is not indexed",
+    "balance-reliance            Medium         an ether balance is copied into storage",
+    "unused-event                Informational  event declared but never emitted",
+    "unused-modifier             Informational  modifier declared but never applied",
+    "block-count-duration        Informational  a duration counted in blocks, not seconds",
+]

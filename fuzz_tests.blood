@@ -1,0 +1,162 @@
+namespace slithered.fuzz
+
+priv const TOKEN: str = """
+pragma solidity 0.8.24;
+
+contract Token {
+    mapping(address => uint256) public balances;
+
+    function airdrop() public { balances[msg.sender] = 1000; }
+
+    function consume() public {
+        require(balances[msg.sender] > 0);
+        balances[msg.sender] -= 1;
+    }
+
+    function backdoor() public { balances[msg.sender] += 1; }
+
+    function echidna_balance_under_1000() public view returns (bool) {
+        return balances[msg.sender] <= 1000;
+    }
+}
+"""
+
+priv const SAFE: str = """
+pragma solidity 0.8.24;
+
+contract Safe {
+    uint256 public counter;
+
+    function bump() public { counter += 1; }
+
+    function reset() public { counter = 0; }
+
+    function echidna_counter_small() public view returns (bool) {
+        return counter <= 1000000;
+    }
+}
+"""
+
+priv fn fuzz(src: str, runs: u64) -> Report {
+    let u = slithered.parse.file("t.sol", src)
+    let opts = Options.standard()
+    opts.runs = runs
+    opts.seed = 7
+    run(u, u.contracts[0], opts)
+}
+
+test "fuzz finds the echidna tutorial bug" {
+    let report = fuzz(TOKEN, 200)
+    assert report.properties.len() == 1
+    assert report.failures.len() == 1
+    let bad = report.failures[0]
+    assert bad.property == "echidna_balance_under_1000"
+    assert bad.kind is .Boolean
+    assert bad.steps.len() == 2
+    assert bad.steps[0].func == "airdrop"
+    assert bad.steps[1].func == "backdoor"
+    assert bad.steps[0].sender == slithered.interp.addr(1)
+}
+
+test "fuzz leaves a sound property alone" {
+    let report = fuzz(SAFE, 40)
+    assert report.properties.len() == 1
+    assert report.failures.len() == 0
+    assert report.calls > 100
+}
+
+test "fuzz reports assertion failures like echidna assertion mode" {
+    let src = """
+pragma solidity 0.8.24;
+contract A {
+    function f(uint256 x) public pure { assert(x < 100); }
+}
+"""
+    let report = fuzz(src, 50)
+    assert report.failures.len() == 1
+    assert report.failures[0].kind is .Assertion
+    assert report.failures[0].why == "assertion failed"
+    assert report.failures[0].steps.len() == 1
+    assert report.failures[0].steps[0].func == "f"
+}
+
+test "fuzz catches an overflow the compiler would panic on" {
+    let src = """
+pragma solidity 0.8.24;
+contract B {
+    uint256 public total;
+    function add(uint256 x) public { total = total + x; }
+    function take(uint256 x) public { total = total - x; }
+}
+"""
+    let report = fuzz(src, 30)
+    assert report.failures.len() == 1
+    assert report.failures[0].kind is .Assertion
+    assert report.failures[0].steps.len() == 1
+}
+
+test "fuzz shrinks arguments toward zero" {
+    let src = """
+pragma solidity 0.8.24;
+contract C {
+    uint256 public seen;
+    function note(uint256 x) public { seen = x; assert(seen == 0); }
+}
+"""
+    let report = fuzz(src, 30)
+    assert report.failures.len() == 1
+    let only = report.failures[0]
+    assert only.steps.len() == 1
+    assert only.steps[0].args[0] == uint.U256.ONE
+}
+
+test "pre-0.8 sources wrap instead of panicking" {
+    let old = slithered.parse.file("old.sol", "pragma solidity ^0.7.0; contract D {}")
+    let new = slithered.parse.file("new.sol", "pragma solidity 0.8.24; contract D {}")
+    assert pre_0_8(old)
+    assert !pre_0_8(new)
+}
+
+test "shrinking drops calls that only revert (crytic/echidna#1505)" {
+    // `gate` must be opened before `trip` can break the property, and `noop` always reverts,
+    // so the shortest failing sequence is `open(); trip()` with nothing else in it.
+    let report = fuzz("""
+pragma solidity 0.8.24;
+contract S {
+    bool public opened;
+    bool public broken;
+
+    function noop() public pure { require(false, "always reverts"); }
+
+    function open() public { opened = true; }
+
+    function trip() public {
+        require(opened, "closed");
+        broken = true;
+    }
+
+    function echidna_not_broken() public view returns (bool) { return !broken; }
+}
+""", 120)
+    assert report.failures.len() == 1
+    let bad = report.failures[0]
+    assert bad.property == "echidna_not_broken"
+    assert bad.steps.len() == 2
+    assert bad.steps[0].func == "open"
+    assert bad.steps[1].func == "trip"
+}
+
+test "a stateless target is reported as a misconfiguration (crytic/echidna#1253)" {
+    let report = fuzz("""
+pragma solidity 0.8.24;
+contract P {
+    function double(uint256 x) public pure returns (uint256) { return x * 2; }
+    function echidna_ok() public pure returns (bool) { return true; }
+}
+""", 5)
+    let warned = false
+    for i in 0..report.notes.len() {
+        if report.notes[i].contains("longer than one add nothing") { warned = true }
+    }
+    assert warned
+}

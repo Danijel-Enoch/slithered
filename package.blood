@@ -1,0 +1,6 @@
+Package {
+    name: "slithered"
+    version: "0.1.0"
+    entry: "slithered.main"
+    deps: [Dep { name: "uint", source: .Blood }]
+}

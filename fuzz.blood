@@ -1,0 +1,516 @@
+namespace slithered.fuzz
+
+/// How hard to fuzz.
+@derive(Copy)
+pub struct Options {
+    pub runs: u64
+    pub seq_len: u64
+    pub seed: u64
+    pub shrink: bool
+    pub max_steps: u64
+    pub assertion_mode: bool
+}
+
+pub fn Options.standard() -> Options {
+    Options {
+        runs: 200,
+        seq_len: 100,
+        seed: 0,
+        shrink: true,
+        max_steps: 200_000,
+        assertion_mode: true,
+    }
+}
+
+/// What kind of property broke.
+@derive(Copy, Eq, Show)
+pub enum PropKind {
+    Boolean
+    Assertion
+}
+
+/// One transaction in a counterexample sequence.
+pub struct Step {
+    pub func: str
+    pub args: Vec<uint.U256>
+    pub sender: uint.U256
+    pub value: uint.U256
+}
+
+/// A property that broke, with the shortest sequence that breaks it.
+pub struct Failure {
+    pub property: str
+    pub kind: PropKind
+    pub why: str
+    pub steps: Vec<Step>
+    pub tried: u64
+}
+
+/// The outcome of a fuzzing session.
+pub struct Report {
+    pub contract: str
+    pub properties: Vec<str>
+    pub failures: Vec<Failure>
+    pub calls: u64
+    pub runs: u64
+    pub notes: Vec<str>
+}
+
+/// Addresses the fuzzer sends transactions from.
+pub fn senders() -> Vec<uint.U256> {
+    [slithered.interp.addr(1), slithered.interp.addr(2), slithered.interp.addr(3)]
+}
+
+/// True for a function whose name marks it as a property.
+pub fn is_property(f: slithered.ast.Func) -> bool {
+    f.params.len() == 0
+        && f.has_body
+        && (f.name.starts_with("echidna_") || f.name.starts_with("invariant_"))
+}
+
+/// True for a function the fuzzer should call.
+pub fn is_callable(f: slithered.ast.Func) -> bool {
+    if !f.has_body || f.is_constructor || f.is_modifier { return false }
+    if is_property(f) { return false }
+    if f.name == "" { return false }
+    if !slithered.detect.is_exposed(f) { return false }
+    !(f.mutability is .View) && !(f.mutability is .Pure)
+}
+
+/// A read-only function is still worth calling when its asserts count.
+pub fn is_assert_target(f: slithered.ast.Func) -> bool {
+    if !f.has_body || f.is_constructor || f.is_modifier || f.name == "" { return false }
+    if is_property(f) { return false }
+    if !slithered.detect.is_exposed(f) { return false }
+    f.mutability is .View || f.mutability is .Pure
+}
+
+/// Fuzzes one contract: random call sequences, then shrink whatever breaks.
+pub fn run(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+) -> Report {
+    let props: Vec<str> = []
+    let callable: Vec<u64> = []
+    for i in 0..c.funcs.len() {
+        if is_property(c.funcs[i]) { props.push(c.funcs[i].name.clone()) }
+        if is_callable(c.funcs[i]) || (opts.assertion_mode && is_assert_target(c.funcs[i])) {
+            callable.push(i)
+        }
+    }
+    let report = Report {
+        contract: c.name.clone(),
+        properties: props.clone(),
+        failures: [],
+        calls: 0,
+        runs: 0,
+        notes: [],
+    }
+    if callable.len() == 0 {
+        report.notes.push("no callable functions found")
+        return report
+    }
+    if opts.seq_len > 1 && !writes_any_state(u, c, callable) {
+        report.notes.push(
+            "no function writes storage, so call sequences longer than one add nothing; `--seq 1` runs the same search faster",
+        )
+    }
+    let rng = std.rand.seeded(opts.seed)
+    let who = senders()
+    // Coverage-guided corpus: sequences that reached a new statement are kept and mutated,
+    // which is what lets a long run of the same call reach deep states.
+    let corpus: Vec<Vec<Step>> = []
+    let covered: Set<u64> = []
+    loop (run_idx: u64 = 0) {
+        if run_idx >= opts.runs { break }
+        if report.failures.len() > 0 && !open_properties(report, props) { break }
+        let m = fresh(u, c, opts)
+        let seed_steps = pick_seed(mut rng, corpus)
+        let steps: Vec<Step> = []
+        loop (k: u64 = 0) {
+            if k >= opts.seq_len { break }
+            let step = if k < seed_steps.len() {
+                clone_step(seed_steps[k])
+            } else {
+                next_step(mut rng, c, callable, who, steps)
+            }
+            let .Some(fi) = find(c, step.func) else { continue(k + 1) }
+            let halt = slithered.interp.invoke(
+                mut m, u, c, c.funcs[fi], step.args, step.sender, step.value, false,
+            )
+            report.calls += 1
+            let called = step.func.clone()
+            steps.push(step)
+            if opts.assertion_mode && halt is .Panic {
+                record(mut report, u, c, opts, steps, called, .Assertion, m.reason)
+                break
+            }
+            let broken = first_broken(mut m, u, c, props)
+            if broken is .Some(idx) {
+                let name: str = props[idx]
+                record(mut report, u, c, opts, steps, name, .Boolean, "${name} returned false")
+                break
+            }
+            continue(k + 1)
+        }
+        slithered.interp.merge_notes(mut report.notes, m.notes)
+        if grew_coverage(mut covered, m.covered) && corpus.len() < 256 {
+            corpus.push(clone_steps(steps))
+        }
+        report.runs += 1
+        continue(run_idx + 1)
+    }
+    report
+}
+
+/// True when at least one callable function writes a state variable.
+priv fn writes_any_state(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    callable: Vec<u64>,
+) -> bool {
+    for i in 0..callable.len() {
+        let fl = slithered.flow.Flow.of(u, c.funcs[callable[i]])
+        for w in 0..fl.writes.len() {
+            if slithered.detect.is_state(c, fl.writes[w].name) { return true }
+        }
+    }
+    false
+}
+
+/// Picks a prefix of a corpus sequence to build on, or nothing for a fresh sequence.
+priv fn pick_seed(mut rng: std.rand.Rng, corpus: Vec<Vec<Step>>) -> Vec<Step> {
+    if corpus.len() == 0 { return [] }
+    if std.rand.Rng.below(mut rng, 100) < 40 { return [] }
+    let chosen = corpus[std.rand.Rng.below(mut rng, corpus.len())]
+    if chosen.len() == 0 { return [] }
+    let keep = std.rand.Rng.below(mut rng, chosen.len()) + 1
+    let out: Vec<Step> = []
+    for i in 0..keep {
+        out.push(clone_step(chosen[i]))
+    }
+    out
+}
+
+priv fn clone_step(s: Step) -> Step {
+    Step { func: s.func.clone(), args: s.args.clone(), sender: s.sender, value: s.value }
+}
+
+/// Picks the next call, with a bias toward repeating the last one so streaks happen.
+priv fn next_step(
+    mut rng: std.rand.Rng,
+    c: slithered.ast.Contract,
+    callable: Vec<u64>,
+    who: Vec<uint.U256>,
+    steps: Vec<Step>,
+) -> Step {
+    let repeat = steps.len() > 0 && std.rand.Rng.below(mut rng, 100) < 35
+    let pick = if repeat {
+        find(c, steps[steps.len() - 1].func) ?? callable[std.rand.Rng.below(mut rng, callable.len())]
+    } else {
+        callable[std.rand.Rng.below(mut rng, callable.len())]
+    }
+    let f = c.funcs[pick]
+    let sender = if repeat {
+        steps[steps.len() - 1].sender
+    } else {
+        who[std.rand.Rng.below(mut rng, who.len())]
+    }
+    Step {
+        func: f.name.clone(),
+        args: gen_args(mut rng, f),
+        sender,
+        value: gen_value(mut rng, f),
+    }
+}
+
+/// Folds a run's coverage into the running set, reporting whether anything was new.
+priv fn grew_coverage(mut covered: Set<u64>, seen: Set<u64>) -> bool {
+    let fresh_hit = false
+    let items = seen.items_view()
+    for i in 0..items.len() {
+        if covered.insert(items[i]) { fresh_hit = true }
+    }
+    fresh_hit
+}
+
+/// Still worth fuzzing while some property has not broken yet.
+priv fn open_properties(report: Report, props: Vec<str>) -> bool {
+    for i in 0..props.len() {
+        let name: str = props[i]
+        if !already_failed(report, name) { return true }
+    }
+    false
+}
+
+priv fn already_failed(report: Report, name: str) -> bool {
+    for i in 0..report.failures.len() {
+        if report.failures[i].property == name { return true }
+    }
+    false
+}
+
+priv fn record(
+    mut report: Report,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+    steps: Vec<Step>,
+    property: str,
+    kind: PropKind,
+    why: str,
+) {
+    if already_failed(report, property) { return }
+    let tried = steps.len()
+    let small = if opts.shrink {
+        shrink(u, c, opts, steps, property, kind)
+    } else {
+        clone_steps(steps)
+    }
+    report.failures.push(Failure {
+        property: property.clone(),
+        kind,
+        why: why.clone(),
+        steps: small,
+        tried,
+    })
+}
+
+/// A machine with the contract deployed and the senders funded.
+priv fn fresh(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+) -> slithered.interp.Machine {
+    let m = slithered.interp.Machine.new(!pre_0_8(u))
+    m.max_steps = opts.max_steps
+    let who = senders()
+    for i in 0..who.len() {
+        slithered.interp.Machine.set_balance(mut m, who[i], uint.U256.from_u64(1_000_000_000_000_000_000))
+    }
+    let _ = slithered.interp.deploy(mut m, u, c, slithered.interp.addr(1))
+    m
+}
+
+/// Solidity below 0.8 wraps instead of reverting.
+pub fn pre_0_8(u: slithered.ast.Unit) -> bool {
+    let at = u.pragma.find("0.") ?? return false
+    let rest: view str = u.pragma[at + 2..]
+    let end = rest.find(".") ?? rest.len()
+    let minor = std.num.parse_u64(rest[0..end]) ?? 99
+    minor < 8
+}
+
+/// Runs each boolean property and returns the first one that does not hold.
+priv fn first_broken(
+    mut m: slithered.interp.Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    props: Vec<str>,
+) -> Option<u64> {
+    for i in 0..props.len() {
+        let name: str = props[i]
+        let snap = slithered.interp.Machine.snapshot(m)
+        let halt = slithered.interp.call_named(
+            mut m, u, c, name, [], slithered.interp.addr(1), uint.U256.ZERO, false,
+        ) ?? slithered.interp.Halt.Ok
+        let held = halt is .Ok && slithered.interp.Val.is_true(m.ret)
+        slithered.interp.Machine.restore(mut m, move snap)
+        m.halt = .Ok
+        if !held { return .Some(i) }
+    }
+    .None
+}
+
+// ------------------------------------------------------------- generation
+
+/// Values worth trying for a 256-bit argument.
+priv fn gen_word(mut rng: std.rand.Rng) -> uint.U256 {
+    match std.rand.Rng.below(mut rng, 10) {
+        0 => uint.U256.ZERO,
+        1 => uint.U256.ONE,
+        2 => uint.U256.MAX,
+        3 => uint.U256.wrapping_sub(uint.U256.MAX, uint.U256.ONE),
+        4 => uint.U256.from_u64(2),
+        5 => uint.U256.wrapping_shl(uint.U256.ONE, 64),
+        6 => uint.U256.wrapping_shl(uint.U256.ONE, 255),
+        7 => uint.U256.from_u64(std.rand.Rng.below(mut rng, 1000)),
+        8 => uint.U256.from_u64(1_000_000_000_000_000_000),
+        _ => uint.U256.from_u64(std.rand.Rng.next(mut rng)),
+    }
+}
+
+priv fn gen_arg(mut rng: std.rand.Rng, ty: str) -> uint.U256 {
+    if ty.starts_with("address") {
+        let who = senders()
+        return match std.rand.Rng.below(mut rng, 5) {
+            0 => uint.U256.ZERO,
+            1 => slithered.interp.addr(999),
+            _ => who[std.rand.Rng.below(mut rng, who.len())],
+        }
+    }
+    if ty.starts_with("bool") {
+        return uint.U256.from_u64(std.rand.Rng.below(mut rng, 2))
+    }
+    if ty.starts_with("uint8") {
+        return uint.U256.from_u64(std.rand.Rng.below(mut rng, 256))
+    }
+    gen_word(mut rng)
+}
+
+priv fn gen_args(mut rng: std.rand.Rng, f: slithered.ast.Func) -> Vec<uint.U256> {
+    let args: Vec<uint.U256> = []
+    for i in 0..f.params.len() {
+        args.push(gen_arg(mut rng, f.params[i].ty))
+    }
+    args
+}
+
+priv fn gen_value(mut rng: std.rand.Rng, f: slithered.ast.Func) -> uint.U256 {
+    if !(f.mutability is .Payable) { return uint.U256.ZERO }
+    match std.rand.Rng.below(mut rng, 4) {
+        0 => uint.U256.ZERO,
+        1 => uint.U256.ONE,
+        2 => uint.U256.from_u64(1_000_000_000_000_000_000),
+        _ => uint.U256.from_u64(std.rand.Rng.below(mut rng, 100_000)),
+    }
+}
+
+// --------------------------------------------------------------- shrinking
+
+priv fn clone_steps(steps: Vec<Step>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..steps.len() {
+        out.push(Step {
+            func: steps[i].func.clone(),
+            args: steps[i].args.clone(),
+            sender: steps[i].sender,
+            value: steps[i].value,
+        })
+    }
+    out
+}
+
+priv fn without(steps: Vec<Step>, drop_at: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..steps.len() {
+        if i == drop_at { continue }
+        out.push(Step {
+            func: steps[i].func.clone(),
+            args: steps[i].args.clone(),
+            sender: steps[i].sender,
+            value: steps[i].value,
+        })
+    }
+    out
+}
+
+/// Replays a sequence and says whether the same property still breaks.
+pub fn replays(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+    steps: Vec<Step>,
+    property: str,
+    kind: PropKind,
+) -> bool {
+    let m = fresh(u, c, opts)
+    let props: Vec<str> = [property.clone()]
+    for i in 0..steps.len() {
+        let .Some(fi) = find(c, steps[i].func) else { continue }
+        let halt = slithered.interp.invoke(
+            mut m, u, c, c.funcs[fi], steps[i].args.clone(), steps[i].sender, steps[i].value, false,
+        )
+        if kind is .Assertion {
+            if halt is .Panic { return true }
+            continue
+        }
+        if first_broken(mut m, u, c, props) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn find(c: slithered.ast.Contract, name: str) -> Option<u64> {
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops steps and then simplifies arguments, keeping the failure alive.
+priv fn shrink(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+    steps: Vec<Step>,
+    property: str,
+    kind: PropKind,
+) -> Vec<Step> {
+    let best = clone_steps(steps)
+    loop () {
+        let shorter = false
+        loop (i: u64 = 0) {
+            if i >= best.len() { break }
+            let candidate = without(best, i)
+            if candidate.len() > 0 && replays(u, c, opts, candidate, property, kind) {
+                best = candidate
+                shorter = true
+                break
+            }
+            continue(i + 1)
+        }
+        if !shorter { break }
+        continue()
+    }
+    for i in 0..best.len() {
+        for a in 0..best[i].args.len() {
+            let smallest = smallest_arg(u, c, opts, best, i, a, property, kind)
+            best[i].args[a] = smallest
+        }
+    }
+    best
+}
+
+/// The smallest value for one argument that still breaks the property, by bisection.
+/// Assumes the failure is monotone in that argument, the usual shrinking assumption.
+priv fn smallest_arg(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+    best: Vec<Step>,
+    i: u64,
+    a: u64,
+    property: str,
+    kind: PropKind,
+) -> uint.U256 {
+    let original = best[i].args[a]
+    if uint.U256.is_zero(original) { return original }
+    if try_arg(u, c, opts, best, i, a, uint.U256.ZERO, property, kind) { return uint.U256.ZERO }
+    // Zero does not reproduce, `original` does: bisect for the boundary between them.
+    loop (lo: uint.U256 = uint.U256.ZERO, hi: uint.U256 = original) {
+        let gap = uint.U256.wrapping_sub(hi, lo)
+        if uint.U256.le(gap, uint.U256.ONE) { break hi }
+        let mid = uint.U256.wrapping_add(lo, uint.U256.shr(gap, 1))
+        if try_arg(u, c, opts, best, i, a, mid, property, kind) {
+            continue(lo, mid)
+        }
+        continue(mid, hi)
+    }
+}
+
+priv fn try_arg(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+    best: Vec<Step>,
+    i: u64,
+    a: u64,
+    value: uint.U256,
+    property: str,
+    kind: PropKind,
+) -> bool {
+    let candidate = clone_steps(best)
+    candidate[i].args[a] = value
+    replays(u, c, opts, candidate, property, kind)
+}

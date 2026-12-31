@@ -1,0 +1,405 @@
+namespace slithered.ast
+
+/// Every operator the expression grammar builds.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    AndAnd
+    OrOr
+    Not
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    Neg
+    BitNot
+}
+
+/// Declared visibility of a function or state variable.
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    Default
+    Public
+    Private
+    Internal
+    External
+}
+
+/// Declared state mutability of a function.
+@derive(Copy, Eq, Show)
+pub enum Mutability {
+    NonPayable
+    View
+    Pure
+    Payable
+}
+
+/// An expression node; children are indices into `Unit.exprs`.
+pub enum Expr {
+    Num { text: str }
+    Text { text: str }
+    Name { name: str }
+    Member { base: u64, field: str }
+    Index { base: u64, key: u64 }
+    Call { callee: u64, args: Vec<u64>, opts: Vec<str>, opt_vals: Vec<u64> }
+    Unary { op: Op, rhs: u64 }
+    Binary { op: Op, lhs: u64, rhs: u64 }
+    Ternary { cond: u64, yes: u64, no: u64 }
+    Group { items: Vec<u64> }
+    Nothing
+}
+
+/// A statement node; children are indices into `Unit.stmts` / `Unit.exprs`.
+pub enum Stmt {
+    VarDecl { ty: str, name: str, init: Option<u64>, line: u64 }
+    Assign { target: u64, op: Option<Op>, value: u64, line: u64 }
+    Eval { expr: u64, line: u64 }
+    If { cond: u64, then_body: Vec<u64>, else_body: Vec<u64>, line: u64 }
+    While { cond: u64, body: Vec<u64>, line: u64 }
+    For { init: Option<u64>, cond: Option<u64>, step: Option<u64>, body: Vec<u64>, line: u64 }
+    Block { body: Vec<u64>, line: u64 }
+    Unchecked { body: Vec<u64>, line: u64 }
+    Return { value: Option<u64>, line: u64 }
+    Emit { name: str, line: u64 }
+    Revert { line: u64 }
+    Break { line: u64 }
+    Continue { line: u64 }
+    Placeholder { line: u64 }
+    Unsupported { text: str, line: u64 }
+}
+
+/// One parameter or return value.
+pub struct Param {
+    pub ty: str
+    pub name: str
+}
+
+/// A function, constructor, modifier or fallback.
+pub struct Func {
+    pub name: str
+    pub params: Vec<Param>
+    pub returns: Vec<Param>
+    pub vis: Visibility
+    pub mutability: Mutability
+    pub modifiers: Vec<str>
+    pub body: Vec<u64>
+    pub has_body: bool
+    pub is_constructor: bool
+    pub is_modifier: bool
+    pub line: u64
+}
+
+/// A state variable.
+pub struct StateVar {
+    pub ty: str
+    pub name: str
+    pub vis: Visibility
+    pub is_constant: bool
+    pub is_immutable: bool
+    pub init: Option<u64>
+    pub line: u64
+}
+
+/// A contract, library or interface.
+pub struct Contract {
+    pub name: str
+    pub kind: str
+    pub bases: Vec<str>
+    pub state: Vec<StateVar>
+    pub funcs: Vec<Func>
+    pub events: Vec<str>
+    pub event_params: Vec<str>
+    pub line: u64
+}
+
+/// One parsed source file, holding the node arenas its contracts point into.
+pub struct Unit {
+    pub path: str
+    pub pragma: str
+    pub pragma_line: u64
+    pub contracts: Vec<Contract>
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub notes: Vec<str>
+}
+
+/// Reads one statement out of a unit's arena.
+pub fn Unit.stmt(u: Unit, id: u64) -> view Stmt from { u } { u.stmts[id] }
+
+/// Reads one expression out of a unit's arena.
+pub fn Unit.expr(u: Unit, id: u64) -> view Expr from { u } { u.exprs[id] }
+
+/// The name a callee expression refers to, ignoring any receiver.
+pub fn Unit.callee_name(u: Unit, id: u64) -> str {
+    match u.exprs[id] {
+        .Name { name } => name.clone(),
+        .Member { base, field } => field.clone(),
+        .Call { callee, .. } => Unit.callee_name(u, callee),
+        _ => "",
+    }
+}
+
+/// The receiver text of a member call such as `token.transfer`, else `""`.
+pub fn Unit.callee_base(u: Unit, id: u64) -> str {
+    match u.exprs[id] {
+        .Member { base, field } => Unit.text_of(u, base),
+        .Call { callee, .. } => Unit.callee_base(u, callee),
+        _ => "",
+    }
+}
+
+/// A flat source-like rendering of an expression, used by reports and detectors.
+pub fn Unit.text_of(u: Unit, id: u64) -> str {
+    match u.exprs[id] {
+        .Num { text } => text.clone(),
+        .Text { text } => text.clone(),
+        .Name { name } => name.clone(),
+        .Nothing => "",
+        .Member { base, field } => {
+            let s = Unit.text_of(u, base)
+            s.push(".")
+            s.push(field)
+            s
+        },
+        .Index { base, key } => {
+            let s = Unit.text_of(u, base)
+            s.push("[")
+            s.push(Unit.text_of(u, key))
+            s.push("]")
+            s
+        },
+        .Call { callee, args, .. } => {
+            let s = Unit.text_of(u, callee)
+            s.push("(")
+            for i in 0..args.len() {
+                if i > 0 { s.push(", ") }
+                s.push(Unit.text_of(u, args[i]))
+            }
+            s.push(")")
+            s
+        },
+        .Unary { op, rhs } => {
+            let s = op_text(op)
+            s.push(Unit.text_of(u, rhs))
+            s
+        },
+        .Binary { op, lhs, rhs } => {
+            let s = Unit.text_of(u, lhs)
+            s.push(" ")
+            s.push(op_text(op))
+            s.push(" ")
+            s.push(Unit.text_of(u, rhs))
+            s
+        },
+        .Ternary { cond, yes, no } => {
+            let s = Unit.text_of(u, cond)
+            s.push(" ? ")
+            s.push(Unit.text_of(u, yes))
+            s.push(" : ")
+            s.push(Unit.text_of(u, no))
+            s
+        },
+        .Group { items } => {
+            let s = "("
+            for i in 0..items.len() {
+                if i > 0 { s.push(", ") }
+                s.push(Unit.text_of(u, items[i]))
+            }
+            s.push(")")
+            s
+        },
+    }
+}
+
+/// The source spelling of an operator.
+pub fn op_text(op: Op) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Pow => "**",
+        .AndAnd => "&&",
+        .OrOr => "||",
+        .Not => "!",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .BitAnd => "&",
+        .BitOr => "|",
+        .BitXor => "^",
+        .Shl => "<<",
+        .Shr => ">>",
+        .Neg => "-",
+        .BitNot => "~",
+    }
+}
+
+/// A contract with its in-file bases' state, functions and events folded in.
+/// Own members come first, so a caller can report on `0..own.len()` and still look up
+/// everything the compiler would see. Bases declared in other files are out of reach.
+pub fn Unit.flattened(u: Unit, c: Contract) -> Contract {
+    let state: Vec<StateVar> = []
+    let funcs: Vec<Func> = []
+    let events: Vec<str> = []
+    let event_params: Vec<str> = []
+    // Own members are copied verbatim, overloads included, so index `i` of the flattened list
+    // is still index `i` of `c` for every member this contract declares.
+    copy_own(c, mut state, mut funcs, mut events, mut event_params)
+    let pending = c.bases.clone()
+    loop (at: u64 = 0) {
+        if at >= pending.len() || at > 32 { break }
+        let name: str = pending[at]
+        let found = Unit.contract(u, name)
+        if found is .Some(base) {
+            copy_members(base, mut state, mut funcs, mut events, mut event_params)
+            for i in 0..base.bases.len() {
+                let next: str = base.bases[i]
+                if !has_text(pending, next) { pending.push(next.clone()) }
+            }
+        }
+        continue(at + 1)
+    }
+    Contract {
+        name: c.name.clone(),
+        kind: c.kind.clone(),
+        bases: c.bases.clone(),
+        state,
+        funcs,
+        events,
+        event_params,
+        line: c.line,
+    }
+}
+
+priv fn copy_own(
+    c: Contract,
+    mut state: Vec<StateVar>,
+    mut funcs: Vec<Func>,
+    mut events: Vec<str>,
+    mut event_params: Vec<str>,
+) {
+    for i in 0..c.state.len() {
+        let v = c.state[i]
+        state.push(StateVar {
+            ty: v.ty.clone(),
+            name: v.name.clone(),
+            vis: v.vis,
+            is_constant: v.is_constant,
+            is_immutable: v.is_immutable,
+            init: v.init,
+            line: v.line,
+        })
+    }
+    for i in 0..c.funcs.len() {
+        funcs.push(clone_func(c.funcs[i]))
+    }
+    for i in 0..c.events.len() {
+        events.push(c.events[i].clone())
+        event_params.push(if i < c.event_params.len() { c.event_params[i].clone() } else { "" })
+    }
+}
+
+/// Copies a base's members, skipping any name the contract already has. Overloads in a base
+/// that share a name with something already present are skipped with it.
+priv fn copy_members(
+    c: Contract,
+    mut state: Vec<StateVar>,
+    mut funcs: Vec<Func>,
+    mut events: Vec<str>,
+    mut event_params: Vec<str>,
+) {
+    for i in 0..c.state.len() {
+        let v = c.state[i]
+        if has_state_named(state, v.name) { continue }
+        state.push(StateVar {
+            ty: v.ty.clone(),
+            name: v.name.clone(),
+            vis: v.vis,
+            is_constant: v.is_constant,
+            is_immutable: v.is_immutable,
+            init: v.init,
+            line: v.line,
+        })
+    }
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        if has_func_named(funcs, f.name) { continue }
+        funcs.push(clone_func(f))
+    }
+    for i in 0..c.events.len() {
+        if has_text(events, c.events[i]) { continue }
+        events.push(c.events[i].clone())
+        event_params.push(if i < c.event_params.len() { c.event_params[i].clone() } else { "" })
+    }
+}
+
+pub fn clone_func(f: Func) -> Func {
+    let params: Vec<Param> = []
+    for i in 0..f.params.len() {
+        params.push(Param { ty: f.params[i].ty.clone(), name: f.params[i].name.clone() })
+    }
+    let returns: Vec<Param> = []
+    for i in 0..f.returns.len() {
+        returns.push(Param { ty: f.returns[i].ty.clone(), name: f.returns[i].name.clone() })
+    }
+    Func {
+        name: f.name.clone(),
+        params,
+        returns,
+        vis: f.vis,
+        mutability: f.mutability,
+        modifiers: f.modifiers.clone(),
+        body: f.body.clone(),
+        has_body: f.has_body,
+        is_constructor: f.is_constructor,
+        is_modifier: f.is_modifier,
+        line: f.line,
+    }
+}
+
+priv fn has_state_named(state: Vec<StateVar>, name: str) -> bool {
+    for i in 0..state.len() {
+        if state[i].name == name { return true }
+    }
+    false
+}
+
+priv fn has_func_named(funcs: Vec<Func>, name: str) -> bool {
+    for i in 0..funcs.len() {
+        if funcs[i].name == name { return true }
+    }
+    false
+}
+
+priv fn has_text(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        let x: str = xs[i]
+        if x == needle { return true }
+    }
+    false
+}
+
+/// Finds a contract by name.
+pub fn Unit.contract(u: Unit, name: str) -> Option<view Contract> from { u } {
+    for i in 0..u.contracts.len() {
+        if u.contracts[i].name == name { return u.contracts.get_view(i) }
+    }
+    .None
+}

@@ -1,0 +1,166 @@
+namespace slithered.lex
+
+/// What a token is.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Ident
+    Number
+    Text
+    Punct
+    Eof
+}
+
+/// One Solidity token with the line it came from.
+pub struct Token {
+    pub kind: Kind
+    pub text: str
+    pub line: u64
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_ident_part(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
+
+/// Operators of two or three bytes, longest first.
+const LONG_PUNCT: [str; 20] = [
+    ">>=", "<<=", "**=", "==", "!=", "<=", ">=", "&&", "||", "**",
+    "<<", ">>", "+=", "-=", "*=", "/=", "%=", "|=", "++", "--",
+]
+
+priv fn starts_with_at(src: str, at: u64, probe: str) -> bool {
+    if at + probe.len() > src.len() { return false }
+    for i in 0..probe.len() {
+        if src.byte(at + i) != probe.byte(i) { return false }
+    }
+    true
+}
+
+/// Turns Solidity source into tokens, dropping comments and whitespace.
+pub fn scan(src: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let line: u64 = 1
+    loop (at: u64 = 0) {
+        if at >= src.len() { break }
+        let c: u8 = src.byte(at)
+        if c == '\n' {
+            line += 1
+            continue(at + 1)
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            continue(at + 1)
+        }
+        if c == '/' && at + 1 < src.len() && src.byte(at + 1) == '/' {
+            continue(skip_line(src, at))
+        }
+        if c == '/' && at + 1 < src.len() && src.byte(at + 1) == '*' {
+            let end = skip_block(src, at)
+            for i in at..end {
+                if src.byte(i) == '\n' { line += 1 }
+            }
+            continue(end)
+        }
+        if c == '"' || c == '\'' {
+            let end = scan_text(src, at)
+            out.push(Token { kind: .Text, text: src[at..end].clone(), line })
+            continue(end)
+        }
+        if is_digit(c) {
+            let end = scan_number(src, at)
+            out.push(Token { kind: .Number, text: src[at..end].clone(), line })
+            continue(end)
+        }
+        if is_ident_start(c) {
+            let end = scan_ident(src, at)
+            out.push(Token { kind: .Ident, text: src[at..end].clone(), line })
+            continue(end)
+        }
+        let width = punct_width(src, at)
+        out.push(Token { kind: .Punct, text: src[at..at + width].clone(), line })
+        continue(at + width)
+    }
+    out.push(Token { kind: .Eof, text: "", line })
+    out
+}
+
+priv fn punct_width(src: str, at: u64) -> u64 {
+    for i in 0..LONG_PUNCT.len() {
+        let probe: str = LONG_PUNCT[i]
+        if starts_with_at(src, at, probe) { return probe.len() }
+    }
+    1
+}
+
+priv fn skip_line(src: str, at: u64) -> u64 {
+    loop (i: u64 = at) {
+        if i >= src.len() { break i }
+        if src.byte(i) == '\n' { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn skip_block(src: str, at: u64) -> u64 {
+    loop (i: u64 = at + 2) {
+        if i + 1 >= src.len() { break src.len() }
+        if src.byte(i) == '*' && src.byte(i + 1) == '/' { break i + 2 }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_text(src: str, at: u64) -> u64 {
+    let quote: u8 = src.byte(at)
+    loop (i: u64 = at + 1) {
+        if i >= src.len() { break src.len() }
+        let c: u8 = src.byte(i)
+        if c == '\\' { continue(i + 2) }
+        if c == quote { break i + 1 }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_number(src: str, at: u64) -> u64 {
+    loop (i: u64 = at) {
+        if i >= src.len() { break i }
+        let c: u8 = src.byte(i)
+        let hexish = (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X'
+        if is_digit(c) || c == '_' || c == '.' || hexish { continue(i + 1) }
+        break i
+    }
+}
+
+priv fn scan_ident(src: str, at: u64) -> u64 {
+    loop (i: u64 = at) {
+        if i >= src.len() { break i }
+        if is_ident_part(src.byte(i)) { continue(i + 1) }
+        break i
+    }
+}
+
+test "scan splits a function header" {
+    let toks = scan("function f(uint256 a) public {}")
+    assert toks.len() == 10
+    assert toks[0].text == "function"
+    assert toks[0].kind is .Ident
+    assert toks[2].text == "("
+    assert toks[9].kind is .Eof
+}
+
+test "scan keeps operators whole and counts lines" {
+    let toks = scan("// note\na >= b && c ** d;")
+    assert toks[0].line == 2
+    assert toks[1].text == ">="
+    assert toks[3].text == "&&"
+    assert toks[5].text == "**"
+}
+
+test "scan skips block comments and reads literals" {
+    let toks = scan("/* drop\nthis */ x = 0x1f; s = \"hi\";")
+    assert toks[0].text == "x"
+    assert toks[0].line == 2
+    assert toks[2].text == "0x1f"
+    assert toks[2].kind is .Number
+    assert toks[6].kind is .Text
+}

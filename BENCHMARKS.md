@@ -1,0 +1,394 @@
+# Benchmarks
+
+`slithered` measured against the tools it is modelled on, on the same inputs, on one machine.
+
+Reproduce everything with:
+
+```sh
+blood build
+./bench/run_all.sh [path/to/extra/corpus]
+```
+
+## What was run
+
+| | version |
+|---|---|
+| slither | 0.11.6 |
+| echidna | 2.4.0 |
+| halmos | 0.3.3 |
+| solc | 0.8.20 and 0.4.25 (via `solc-select`) |
+| blood | 0.0.28 |
+| slithered | this tree |
+
+Host: macOS 15 (Darwin 25.6.0), Apple Silicon. Run on 2026-12-31. Times are wall clock,
+best of 3 for slither and best of 5 for slithered, measured by the harnesses in `bench/`.
+
+Corpora:
+
+| corpus | what it is | why |
+|---|---|---|
+| `bench/corpus` | 10 contracts, Solidity 0.8, written for this comparison | one clean instance of each vulnerability class |
+| [`crytic/not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts) | 25 files, Solidity 0.4 | written by Slither's own authors, so it cannot be tuned in slithered's favour |
+| [`OpenZeppelin/openzeppelin-contracts`](https://github.com/OpenZeppelin/openzeppelin-contracts) `contracts/` | 264 files | audited production code: a false-positive test, not a bug-finding one |
+| `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
+| `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
+
+---
+
+## 1. `detect` vs slither
+
+### Purpose-built 0.8 corpus — `bench/corpus`, 10 files
+
+| tool | findings | seconds |
+|---|---|---|
+| slither | 50 | 3.98 |
+| **slithered** | **60** | **0.005** (752x faster) |
+
+Detector by detector:
+
+```
+detector                          slither  slithered  verdict
+arbitrary-send-erc20                    1          1  match
+arbitrary-send-eth                      3          3  match
+calls-loop                              1          1  match
+constable-states                        2          2  match
+controlled-delegatecall                 1          1  match
+costly-loop                             1          1  match
+divide-before-multiply                  1          1  match
+events-access                           0          1  extra
+events-maths                            0          4  extra
+immutable-states                        4          4  match
+incorrect-equality                      1          1  match
+locked-ether                            1          1  match
+low-level-calls                         3          3  match
+missing-zero-check                      7          7  match
+msg-value-loop                          1          1  match
+reentrancy-benign                       1          1  match
+reentrancy-eth                          1          1  match
+reentrancy-unlimited-gas                1          1  match
+shadowing-local                         1          1  match
+solc-version                           10         10  match
+suicidal                                1          1  match
+timestamp                               1          1  match
+tx-origin                               1          1  match
+unchecked-lowlevel                      1          1  match
+unchecked-send                          1          1  match
+unchecked-transfer                      2          2  match
+uninitialized-state                     1          1  match
+unprotected-critical-write              0          4  extra
+weak-prng                               1          2  +1 more
+
+rules slither reports that slithered does not: []
+```
+
+25 of slither's 26 detector classes match **exactly**. `weak-prng` has one extra:
+`block.number % 100` in `Randomness.weak()`, which is genuinely weak randomness.
+`events-access`, `events-maths` and `unprotected-critical-write` are slithered's own.
+
+### Trail of Bits corpus — 25 files, Solidity 0.4
+
+| tool | findings | seconds | files handled |
+|---|---|---|---|
+| slither | 385 | 20.57 | 21 compiled, **4 failed** |
+| **slithered** | **520** | **0.14** (144x faster) | **25 parsed, 0 failed** |
+
+<details>
+<summary>Detector by detector (47 rules)</summary>
+
+```
+detector                            slither  slithered
+arbitrary-send-erc20                      0          2  <- extra
+arbitrary-send-eth                        3          1
+assembly                                  3          5
+boolean-equal                             8          9
+calls-loop                                2          4
+constable-states                          7          7
+constant-function-asm                     3          3
+controlled-array-length                   4          1
+controlled-delegatecall                   0          3  <- extra
+costly-loop                               0          4  <- extra
+dead-code                                 1          1
+deprecated-standards                     17         44
+divide-before-multiply                    9          8
+encode-packed-collision                   1          1
+events-access                             5         12
+events-maths                              6         21
+external-function                        13         57
+immutable-states                          0          2  <- extra
+incorrect-equality                       11         12
+incorrect-modifier                        3          3
+locked-ether                              1          1
+low-level-calls                           7         18
+missing-zero-check                        8         24
+msg-value-in-nonpayable                   4          8
+naming-convention                       150         53
+reentrancy-benign                         3         23
+reentrancy-eth                            4          4
+reentrancy-events                         6         15
+reentrancy-no-eth                         5         15
+reentrancy-unlimited-gas                 17         13
+shadowing-builtin                         1          1
+shadowing-local                           3          1
+shadowing-state                           2          2
+solc-version                             39         24
+suicidal                                  1          1
+tautology                                 2          5
+timestamp                                13         18
+unchecked-arithmetic                      0         21  <- extra
+unchecked-lowlevel                        0          1  <- extra
+unchecked-send                           15         16
+unchecked-transfer                        1          1
+unindexed-event-address                   2         15
+uninitialized-state                       1          8
+uninitialized-storage                     1          1
+unprotected-critical-write                0         14  <- extra
+unused-event                              0         12  <- extra
+unused-modifier                           0          1  <- extra
+unused-state                              0          1  <- extra
+weak-prng                                 3          3
+```
+
+</details>
+
+**No detector class slither reports that slithered misses**, including the ones that matter
+most: `reentrancy-eth` 4 vs 4, `weak-prng` 3 vs 3, `uninitialized-storage` 1 vs 1,
+`encode-packed-collision` 1 vs 1, `dead-code` 1 vs 1.
+
+Read the differences carefully rather than as a scoreboard:
+
+- **slithered reads four files slither cannot build**, including `DAO.sol`, where slither
+  reports nothing. Most of the gap in `reentrancy-benign` (23 vs 3) and `reentrancy-events`
+  (15 vs 6) is that file.
+- **slither reports more `naming-convention`** (150 vs 53) because it repeats inherited members
+  under each derived contract. slithered reports each declaration once.
+- **Granularity differs** on `deprecated-standards` (44 vs 17) and `low-level-calls` (18 vs 7):
+  slithered reports per occurrence, slither groups per contract.
+- **`arbitrary-send-eth` 1 vs 3** and **`controlled-array-length` 1 vs 4** are places slithered
+  is still narrower. Both are reported where the destination or the length is parameter-derived;
+  slither's taint analysis follows values further than slithered's text-level check.
+
+### What this corpus fixed
+
+It was used to close gaps, not just to score them. Running it surfaced:
+
+| defect | effect |
+|---|---|
+| Solidity 0.4 `a.call.value(x)()` was not parsed | **every** reentrancy finding on 0.4 code was missed; `reentrancy-eth` went 0 → 4 |
+| no inheritance resolution | 47 bogus `uninitialized-state`; inherited modifiers invisible to the access-control rules |
+| `constable-states` ignored whether the initializer was foldable | `= msg.sender` suggested as `constant` |
+| `immutable-states` was not version-gated | `immutable` suggested to Solidity 0.4 code, where the keyword does not exist |
+| path dedup in `prove` discarded useful runs | see §3 |
+
+---
+
+## 2. False positives on audited code
+
+OpenZeppelin `contracts/`, 264 files, 0.05 s:
+
+| severity | findings |
+|---|---|
+| High | **12** |
+| Medium | **25** |
+| Low | 314 |
+| Informational | 847 |
+| Optimization | 268 |
+| **total** | **1,466** |
+
+High and Medium by rule:
+
+```
+locked-ether 7, msg-value-in-nonpayable 5, encode-packed-collision 4,
+uninitialized-state 3, reentrancy-no-eth 3, unchecked-transfer 3, divide-before-multiply 3,
+tautology 3, incorrect-equality 2, controlled-delegatecall 2, arbitrary-send-erc20 2
+```
+
+Getting from the first run to this took fixing five false-positive sources that only real code
+exposes:
+
+| source | before | fix |
+|---|---|---|
+| `constant-function-asm` on every `view` function containing assembly | **412** | only report below Solidity 0.5, where it actually broke callers |
+| `locked-ether` on abstract contracts and proxies | 17 | skip abstract contracts; a `delegatecall` in the fallback forwards ether |
+| `unchecked-transfer` on ERC-721's `transferFrom` | 5 | require an external call, and skip receivers whose type mentions 721/1155 — ERC-721 transfers return nothing |
+| `uninitialized-state` on libraries and assembly-written storage | 28 | libraries have no storage; a contract using assembly can write state invisibly |
+| `dead-code` on library internals | 826 | a library's `internal` functions exist for other files, and slithered reads one file at a time |
+
+A crash was also found here: overloaded functions (`send(address)`, `send(address,uint256)`,
+`send(address,uint256,bytes)`) broke the index alignment between a contract's own member list and
+its flattened one. Fixed and pinned by a test.
+
+---
+
+## 3. `fuzz` vs echidna
+
+Echidna at `--test-limit 200000`, slithered at `--runs 400`:
+
+```
+contract      expect |   echidna    secs  calls |  slithered    secs  calls
+--------------------------------------------------------------------------------------
+TokenHole        bug |     FOUND    2.68      6 |      FOUND    0.01      2
+Counter          bug |     FOUND    8.00     22 |      FOUND    0.01     17
+SafeVault      clean |     clean    6.75      0 |      clean    0.05      0
+Overflow         bug |     FOUND    1.66      6 |      FOUND    0.01      1
+
+correct verdicts — echidna 4/4, slithered 4/4
+```
+
+`calls` is the length of the shrunk counterexample sequence. slithered's are shorter on every
+case because it shrinks arguments by **bisection** rather than by repeated halving.
+
+### The deep-state case
+
+`Counter` needs 17 consecutive `bump()` calls with no `reset()` in between. At echidna's **own
+default budget** (`--test-limit 50000`):
+
+```
+echidna_never_tripped: passing
+Total calls: 50000
+```
+
+Echidna reports the property as holding. It needs 200,000 calls and 8 s to find it. slithered
+finds it in 3,498 calls and 0.01 s, and shrinks to exactly 17.
+
+This is not a free win — it is the fix for slithered's own weakness. Pure uniform random
+sequence generation could not reach it either (clean at `--seq 100`, 30,000 calls). Two changes
+made it reachable:
+
+1. **A coverage-guided corpus.** Every run records which statements it reached; a sequence that
+   reaches a new one is kept and later used as a prefix to build on. This is echidna's corpus
+   idea, which slithered did not have.
+2. **A repeat bias.** 35% of the time the generator repeats the previous call rather than
+   drawing a fresh one, so streaks happen at all.
+
+---
+
+## 4. `prove` vs halmos
+
+```
+check                     expected |   halmos |  slithered
+--------------------------------------------------------------
+check_never_42               found |    found |      found
+check_window                 found |    found |      found
+check_increment_grows        clean |    clean |      clean
+check_cannot_empty           found |    found |      found
+check_no_overflow            found |    found |      found
+check_pair                   found |    found |      found
+check_product                found |    found |      found
+check_mask                   found |    found |      found
+check_loop                   found |    found |      found
+check_hash                   clean |    found |      clean  <- halmos wrong
+check_contradiction          clean |    clean |      clean
+
+halmos    10/11 correct    2.42s
+slithered 11/11 correct    0.01s   (191x faster)
+```
+
+### Reading that honestly
+
+**halmos is a real SMT prover. slithered searches.** The one case slithered gets right and
+halmos does not is a modelling artifact, not better reasoning:
+
+- `check_hash` asserts `uint256(keccak256(abi.encodePacked(x))) % 1000 != 7`. halmos reports
+  `x = 0` as a counterexample, but `keccak256(uint256(0)) % 1000 = 947`, so that input does not
+  violate the assertion. halmos models keccak as an uninterpreted function, which is the right
+  call for a prover and produces a counterexample that does not replay. slithered hashes
+  concretely, so it cannot produce this class of spurious result — and equally cannot reason
+  about preimages at all.
+- `check_loop` (a symbolic trip count reaching `acc == 14`) needs `--loop 12` on halmos; at its
+  default loop bound of 2 it reports PASS. slithered executes loops concretely up to its step
+  budget, so it finds `n = 7` without being told.
+
+Two cases slithered only solves because of a **dictionary**, not reasoning:
+
+- `check_product` needs `x * y == 391` with both under 100. slithered seeds its probes with the
+  literals the function mentions, plus the divisors of small ones — so 17 and 23 are in the
+  candidate pool. It reports `x = 17, y = 23`, the same pair halmos derives.
+- `check_mask` needs `x & 0xff == 0x42`; `0x42` is in the pool for the same reason.
+
+A non-linear or bitwise constraint with no literal to latch onto remains out of reach. This is
+why slithered's output never says "proved" — it says *"no counterexample in N path(s)"*.
+
+### What `prove` guarantees instead
+
+Every counterexample is **replayed concretely before it is reported**. A candidate the solver
+produces is re-executed; if the assertion does not actually fail, it is not reported. So a
+counterexample slithered prints is a real execution, which is the property the `check_hash` row
+above shows halmos does not have
+([a16z/halmos#579](https://github.com/a16z/halmos/issues/579),
+[#562](https://github.com/a16z/halmos/issues/562)).
+
+### What this corpus fixed
+
+`check_pair` (`a + b == 1500`, both under 1000) was reported as **"holds"** — a false negative,
+the worst outcome for a prover. Two bugs:
+
+1. The flip solver moved only one variable of a linear form, so with `a` pinned by
+   `require(a < 1000)` it never tried moving `b`. It now enqueues one candidate per variable.
+2. Runs were deduplicated by **path signature**, so a second run down the same branches with
+   different values was thrown away — exactly the run whose updated values let the solver aim
+   further. Deduplication is now on the input vector.
+
+The "holds on all N reachable paths" wording was also wrong, and was replaced.
+
+---
+
+## 5. Issues from the upstream trackers
+
+Open issues on slither, echidna and halmos were read and checked against this implementation.
+Each fix is pinned by a regression test naming the issue.
+
+### Bugs slithered shared and has fixed
+
+| issue | what it is | what changed |
+|---|---|---|
+| [crytic/echidna#1556](https://github.com/crytic/echidna/issues/1556) | a sender with no balance could still attach `msg.value` | a transaction reverts unless the sender holds the value, and the value is debited from the sender |
+| [a16z/halmos#595](https://github.com/a16z/halmos/issues/595) | `addmod`/`mulmod` crash on a zero modulus | both implemented at 512 bits; a zero modulus reverts as Solidity 0.8 does |
+| [a16z/halmos#593](https://github.com/a16z/halmos/issues/593) | bitwise `NOT` treated as logical negation | pinned: `~(1 == 1)` is `MAX - 1`, `!(1 == 1)` is `false` |
+| [crytic/slither#3198](https://github.com/crytic/slither/issues/3198) | ignored ERC-20 return value inside `try`/`catch` is missed | `try f() returns (…) { … }` is parsed into the declaration plus the success block instead of skipped |
+| [crytic/slither#3055](https://github.com/crytic/slither/issues/3055) | `arbitrary-send-erc20` fires on EIP-712 signed orders | a verified signature counts as pinning the `from` address |
+
+### Behaviour slithered already had, now pinned by a test
+
+- [crytic/slither#2781](https://github.com/crytic/slither/issues/2781) — `msg.value` in a non-payable function.
+- [crytic/echidna#1505](https://github.com/crytic/echidna/issues/1505) — shrinking drops calls that only revert.
+- [a16z/halmos#579](https://github.com/a16z/halmos/issues/579), [#562](https://github.com/a16z/halmos/issues/562) — no false counterexamples: every one is replayed.
+- [a16z/halmos#554](https://github.com/a16z/halmos/issues/554) — human-readable counterexamples (`x = 42`, not a hex blob).
+
+### Upstream enhancement requests implemented here
+
+| issue | what shipped |
+|---|---|
+| [crytic/slither#2782](https://github.com/crytic/slither/issues/2782) | `unused-event`, `unused-modifier` |
+| [crytic/slither#2778](https://github.com/crytic/slither/issues/2778) | `balance-reliance` |
+| [crytic/slither#3109](https://github.com/crytic/slither/issues/3109) | `block-count-duration` |
+| [crytic/slither#3041](https://github.com/crytic/slither/issues/3041) | `incorrect-equality` drops to Low confidence in a `view`/`pure` function rather than being suppressed, keeping parity with slither while encoding the issue's argument |
+| [crytic/echidna#1253](https://github.com/crytic/echidna/issues/1253) | a fuzz target that writes no storage is reported as a misconfiguration |
+| [crytic/echidna#1537](https://github.com/crytic/echidna/issues/1537) | `prove` also checks argument-free `echidna_*` / `invariant_*` properties |
+| halmos's own `revert-all` warning | "every path reverted; the `require`s may be too strict" |
+
+### Issues that do not apply
+
+Anything about solc remappings, Foundry/Hardhat project layout, Vyper, Z3 invocation, Haskell
+worker scheduling, GPU backends, or EVM opcode semantics slithered does not execute (`MSIZE`,
+`RETURNDATACOPY`, `SELFDESTRUCT`, `CLZ`). slithered reads source and has no bytecode layer, so
+these have no counterpart in it.
+
+---
+
+## 6. Limits of this comparison
+
+State these alongside the numbers:
+
+- **The detect corpora are 35 files.** Parity is measured narrowly. A wider sweep would very
+  likely find more gaps.
+- **Scoring is by detector-class count**, not by hand-verifying all 520 findings on the 0.4
+  corpus. Counts that differ are explained above, but not every individual finding was checked.
+- **`bench/corpus` was written by the same author as the tool.** The Trail of Bits corpus is the
+  honest half of the detect comparison; treat the 0.8 corpus as a smoke test.
+- **slither does strictly more analysis.** It compiles, builds SlithIR, and runs real taint
+  analysis across contracts and files. slithered parses one file. The speed difference is mostly
+  that difference, not better engineering — and it is why `arbitrary-send-eth` and
+  `controlled-array-length` are still narrower here.
+- **Neither `fuzz` nor `prove` models a second contract.** A reentrancy harness that needs an
+  attacker contract cannot be expressed, which is why reentrancy is a `detect` finding here.
+- **`int256` is treated as unsigned** throughout the executing modes.

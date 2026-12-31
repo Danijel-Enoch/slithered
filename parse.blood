@@ -1,0 +1,1178 @@
+namespace slithered.parse
+
+/// Parser state: the token stream plus the arenas it fills.
+pub struct Parser {
+    priv toks: Vec<slithered.lex.Token>
+    priv at: u64
+    priv exprs: Vec<slithered.ast.Expr>
+    priv stmts: Vec<slithered.ast.Stmt>
+    priv notes: Vec<str>
+}
+
+priv fn is_at(p: Parser, s: str) -> bool { p.toks[p.at].text == s }
+
+priv fn is_ahead(p: Parser, n: u64, s: str) -> bool { ahead_text(p, n) == s }
+
+priv fn ahead_text(p: Parser, n: u64) -> view str from { p } {
+    let i = if p.at + n < p.toks.len() { p.at + n } else { p.toks.len() - 1 }
+    p.toks[i].text
+}
+
+priv fn kind_at(p: Parser) -> slithered.lex.Kind { p.toks[p.at].kind }
+
+priv fn kind_ahead(p: Parser, n: u64) -> slithered.lex.Kind {
+    let i = if p.at + n < p.toks.len() { p.at + n } else { p.toks.len() - 1 }
+    p.toks[i].kind
+}
+
+priv fn line_at(p: Parser) -> u64 { p.toks[p.at].line }
+
+priv fn text_at(p: Parser) -> str { p.toks[p.at].text.clone() }
+
+priv fn done(p: Parser) -> bool { p.toks[p.at].kind is .Eof }
+
+priv fn bump(mut p: Parser) {
+    if p.at + 1 < p.toks.len() { p.at += 1 }
+}
+
+priv fn take(mut p: Parser) -> str {
+    let t = text_at(p)
+    bump(mut p)
+    t
+}
+
+priv fn eat(mut p: Parser, s: str) -> bool {
+    if is_at(p, s) {
+        bump(mut p)
+        return true
+    }
+    false
+}
+
+priv fn note(mut p: Parser, msg: str) {
+    if p.notes.len() < 64 { p.notes.push(msg.clone()) }
+}
+
+priv fn add_expr(mut p: Parser, move e: slithered.ast.Expr) -> u64 {
+    p.exprs.push(move e)
+    p.exprs.len() - 1
+}
+
+priv fn add_stmt(mut p: Parser, move s: slithered.ast.Stmt) -> u64 {
+    p.stmts.push(move s)
+    p.stmts.len() - 1
+}
+
+/// Words that always start a type.
+const TYPE_WORDS: [str; 10] = [
+    "uint", "int", "bool", "address", "string", "bytes", "mapping", "byte", "fixed", "ufixed",
+]
+
+priv fn is_type_word(s: str) -> bool {
+    for i in 0..TYPE_WORDS.len() {
+        let w: str = TYPE_WORDS[i]
+        if s == w { return true }
+        // uint8 .. uint256, bytes1 .. bytes32, int128
+        if s.starts_with(w) && s.len() > w.len() && is_all_digits(s[w.len()..]) { return true }
+    }
+    false
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+const LOCATIONS: [str; 4] = ["memory", "storage", "calldata", "payable"]
+
+priv fn is_location(s: str) -> bool {
+    for i in 0..LOCATIONS.len() {
+        let w: str = LOCATIONS[i]
+        if s == w { return true }
+    }
+    false
+}
+
+/// Reads a type, returning its flattened source text.
+priv fn parse_type(mut p: Parser) -> str {
+    let out = take(mut p)
+    if out == "mapping" && is_at(p, "(") {
+        out.push(balanced_text(mut p))
+        return out
+    }
+    loop () {
+        if is_at(p, ".") && kind_ahead(p, 1) is .Ident {
+            out.push(take(mut p))
+            out.push(take(mut p))
+            continue()
+        }
+        break
+    }
+    loop () {
+        if is_at(p, "[") {
+            out.push(balanced_text(mut p))
+            continue()
+        }
+        break
+    }
+    loop () {
+        if kind_at(p) is .Ident && is_location(text_at(p)) {
+            out.push(" ")
+            out.push(take(mut p))
+            continue()
+        }
+        break
+    }
+    out
+}
+
+/// Consumes a balanced bracket group and returns its text, brackets included.
+priv fn balanced_text(mut p: Parser) -> str {
+    let open = text_at(p)
+    let close: str = match open {
+        "(" => ")",
+        "[" => "]",
+        "{" => "}",
+        _ => "",
+    }
+    if close == "" { return take(mut p) }
+    let out = take(mut p)
+    loop (depth: u64 = 1) {
+        if done(p) { break }
+        if is_at(p, open) {
+            out.push(take(mut p))
+            continue(depth + 1)
+        }
+        if is_at(p, close) {
+            out.push(take(mut p))
+            if depth == 1 { break }
+            continue(depth - 1)
+        }
+        out.push(take(mut p))
+        continue(depth)
+    }
+    out
+}
+
+/// Skips a balanced bracket group without keeping its text.
+priv fn skip_balanced(mut p: Parser) {
+    let _ = balanced_text(mut p)
+}
+
+priv fn skip_to_semi(mut p: Parser) {
+    loop () {
+        if done(p) { break }
+        if is_at(p, ";") {
+            bump(mut p)
+            break
+        }
+        if is_at(p, "{") {
+            skip_balanced(mut p)
+            continue()
+        }
+        bump(mut p)
+        continue()
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+priv fn parse_expr(mut p: Parser) -> u64 { parse_ternary(mut p) }
+
+priv fn parse_ternary(mut p: Parser) -> u64 {
+    let cond = parse_or(mut p)
+    if eat(mut p, "?") {
+        let yes = parse_ternary(mut p)
+        let _ = eat(mut p, ":")
+        let no = parse_ternary(mut p)
+        return add_expr(mut p, .Ternary { cond, yes, no })
+    }
+    cond
+}
+
+priv fn parse_or(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_and(mut p)) {
+        if eat(mut p, "||") {
+            let rhs = parse_and(mut p)
+            continue(add_expr(mut p, .Binary { op: .OrOr, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_and(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_equality(mut p)) {
+        if eat(mut p, "&&") {
+            let rhs = parse_equality(mut p)
+            continue(add_expr(mut p, .Binary { op: .AndAnd, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_equality(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_compare(mut p)) {
+        if eat(mut p, "==") {
+            let rhs = parse_compare(mut p)
+            continue(add_expr(mut p, .Binary { op: .Eq, lhs, rhs }))
+        }
+        if eat(mut p, "!=") {
+            let rhs = parse_compare(mut p)
+            continue(add_expr(mut p, .Binary { op: .Ne, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_compare(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_bit_or(mut p)) {
+        let op: slithered.ast.Op = if is_at(p, "<") {
+            .Lt
+        } else if is_at(p, "<=") {
+            .Le
+        } else if is_at(p, ">") {
+            .Gt
+        } else if is_at(p, ">=") {
+            .Ge
+        } else {
+            break lhs
+        }
+        bump(mut p)
+        let rhs = parse_bit_or(mut p)
+        continue(add_expr(mut p, .Binary { op, lhs, rhs }))
+    }
+}
+
+priv fn parse_bit_or(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_bit_xor(mut p)) {
+        if is_at(p, "|") {
+            bump(mut p)
+            let rhs = parse_bit_xor(mut p)
+            continue(add_expr(mut p, .Binary { op: .BitOr, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_bit_xor(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_bit_and(mut p)) {
+        if is_at(p, "^") {
+            bump(mut p)
+            let rhs = parse_bit_and(mut p)
+            continue(add_expr(mut p, .Binary { op: .BitXor, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_bit_and(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_shift(mut p)) {
+        if is_at(p, "&") {
+            bump(mut p)
+            let rhs = parse_shift(mut p)
+            continue(add_expr(mut p, .Binary { op: .BitAnd, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_shift(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_sum(mut p)) {
+        if is_at(p, "<<") {
+            bump(mut p)
+            let rhs = parse_sum(mut p)
+            continue(add_expr(mut p, .Binary { op: .Shl, lhs, rhs }))
+        }
+        if is_at(p, ">>") {
+            bump(mut p)
+            let rhs = parse_sum(mut p)
+            continue(add_expr(mut p, .Binary { op: .Shr, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_sum(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_product(mut p)) {
+        if is_at(p, "+") {
+            bump(mut p)
+            let rhs = parse_product(mut p)
+            continue(add_expr(mut p, .Binary { op: .Add, lhs, rhs }))
+        }
+        if is_at(p, "-") {
+            bump(mut p)
+            let rhs = parse_product(mut p)
+            continue(add_expr(mut p, .Binary { op: .Sub, lhs, rhs }))
+        }
+        break lhs
+    }
+}
+
+priv fn parse_product(mut p: Parser) -> u64 {
+    loop (lhs: u64 = parse_power(mut p)) {
+        let op: slithered.ast.Op = if is_at(p, "*") {
+            .Mul
+        } else if is_at(p, "/") {
+            .Div
+        } else if is_at(p, "%") {
+            .Mod
+        } else {
+            break lhs
+        }
+        bump(mut p)
+        let rhs = parse_power(mut p)
+        continue(add_expr(mut p, .Binary { op, lhs, rhs }))
+    }
+}
+
+priv fn parse_power(mut p: Parser) -> u64 {
+    let lhs = parse_unary(mut p)
+    if eat(mut p, "**") {
+        let rhs = parse_power(mut p)
+        return add_expr(mut p, .Binary { op: .Pow, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser) -> u64 {
+    if is_at(p, "!") {
+        bump(mut p)
+        let rhs = parse_unary(mut p)
+        return add_expr(mut p, .Unary { op: .Not, rhs })
+    }
+    if is_at(p, "-") {
+        bump(mut p)
+        let rhs = parse_unary(mut p)
+        return add_expr(mut p, .Unary { op: .Neg, rhs })
+    }
+    if is_at(p, "~") {
+        bump(mut p)
+        let rhs = parse_unary(mut p)
+        return add_expr(mut p, .Unary { op: .BitNot, rhs })
+    }
+    if is_at(p, "++") || is_at(p, "--") || is_at(p, "+") {
+        bump(mut p)
+        return parse_unary(mut p)
+    }
+    if is_at(p, "new") || is_at(p, "delete") {
+        bump(mut p)
+        return parse_unary(mut p)
+    }
+    parse_postfix(mut p)
+}
+
+priv fn parse_postfix(mut p: Parser) -> u64 {
+    // Solidity 0.4 wrote `a.call.value(v).gas(g)(data)`; 0.6 writes `a.call{value: v}(data)`.
+    // Collect the old form's modifiers here so both spellings build the same Call node.
+    let pending_keys: Vec<str> = []
+    let pending_vals: Vec<u64> = []
+    loop (base: u64 = parse_primary(mut p)) {
+        if is_at(p, ".") && is_call_modifier(p) && base_is_lowlevel(p, base) {
+            bump(mut p)
+            let key = take(mut p)
+            let got = parse_args(mut p)
+            pending_keys.push(key)
+            pending_vals.push(if got.len() > 0 { got[0] } else { add_expr(mut p, .Nothing) })
+            continue(base)
+        }
+        if is_at(p, ".") {
+            bump(mut p)
+            let field = take(mut p)
+            continue(add_expr(mut p, .Member { base, field }))
+        }
+        if is_at(p, "[") {
+            bump(mut p)
+            let key = if is_at(p, "]") { add_expr(mut p, .Nothing) } else { parse_expr(mut p) }
+            let _ = eat(mut p, "]")
+            continue(add_expr(mut p, .Index { base, key }))
+        }
+        if is_at(p, "{") && call_options_follow(p) {
+            let opt = parse_call_options(mut p)
+            if is_at(p, "(") {
+                let args = parse_args(mut p)
+                continue(add_expr(mut p, .Call { callee: base, args, opts: opt.0, opt_vals: opt.1 }))
+            }
+            continue(base)
+        }
+        if is_at(p, "(") {
+            let args = parse_args(mut p)
+            let opts = std.mem.take(mut pending_keys)
+            let opt_vals = std.mem.take(mut pending_vals)
+            continue(add_expr(mut p, .Call { callee: base, args, opts, opt_vals }))
+        }
+        if is_at(p, "++") || is_at(p, "--") {
+            bump(mut p)
+            continue(base)
+        }
+        break base
+    }
+}
+
+/// `.value(` or `.gas(` directly after a low-level call member.
+priv fn is_call_modifier(p: Parser) -> bool {
+    let name = ahead_text(p, 1)
+    (name == "value" || name == "gas") && is_ahead(p, 2, "(")
+}
+
+/// The expression so far is `x.call`, `x.send` and friends.
+priv fn base_is_lowlevel(p: Parser, base: u64) -> bool {
+    if p.exprs[base] is .Member { base: inner, field } {
+        return slithered.flow.is_lowlevel(field)
+    }
+    false
+}
+
+/// True when `{` starts call options (`{value: x}`) rather than a block.
+priv fn call_options_follow(p: Parser) -> bool {
+    kind_ahead(p, 1) is .Ident && is_ahead(p, 2, ":")
+}
+
+priv fn parse_call_options(mut p: Parser) -> (Vec<str>, Vec<u64>) {
+    let keys: Vec<str> = []
+    let vals: Vec<u64> = []
+    let _ = eat(mut p, "{")
+    loop () {
+        if done(p) || is_at(p, "}") { break }
+        if kind_at(p) is .Ident && is_ahead(p, 1, ":") {
+            keys.push(take(mut p))
+            bump(mut p)
+            vals.push(parse_expr(mut p))
+            let _ = eat(mut p, ",")
+            continue()
+        }
+        bump(mut p)
+        continue()
+    }
+    let _ = eat(mut p, "}")
+    (keys, vals)
+}
+
+priv fn parse_args(mut p: Parser) -> Vec<u64> {
+    let args: Vec<u64> = []
+    let _ = eat(mut p, "(")
+    loop () {
+        if done(p) || is_at(p, ")") { break }
+        // Named arguments: `f({a: 1})` already handled; `f(a: 1)` is not legal Solidity.
+        args.push(parse_expr(mut p))
+        if eat(mut p, ",") { continue() }
+        break
+    }
+    let _ = eat(mut p, ")")
+    args
+}
+
+priv fn parse_primary(mut p: Parser) -> u64 {
+    if kind_at(p) is .Number {
+        let text = take(mut p)
+        // Denominations: `1 ether`, `3 days`.
+        if kind_at(p) is .Ident && is_unit_word(text_at(p)) {
+            let unit = take(mut p)
+            return add_expr(mut p, .Num { text: scale_literal(text, unit) })
+        }
+        return add_expr(mut p, .Num { text })
+    }
+    if kind_at(p) is .Text {
+        let text = take(mut p)
+        return add_expr(mut p, .Text { text })
+    }
+    if is_at(p, "(") {
+        bump(mut p)
+        let items: Vec<u64> = []
+        loop () {
+            if done(p) || is_at(p, ")") { break }
+            items.push(parse_expr(mut p))
+            if eat(mut p, ",") { continue() }
+            break
+        }
+        let _ = eat(mut p, ")")
+        if items.len() == 1 { return items[0] }
+        return add_expr(mut p, .Group { items })
+    }
+    if is_at(p, "[") {
+        bump(mut p)
+        let items: Vec<u64> = []
+        loop () {
+            if done(p) || is_at(p, "]") { break }
+            items.push(parse_expr(mut p))
+            if eat(mut p, ",") { continue() }
+            break
+        }
+        let _ = eat(mut p, "]")
+        return add_expr(mut p, .Group { items })
+    }
+    if kind_at(p) is .Ident {
+        let name = take(mut p)
+        return add_expr(mut p, .Name { name })
+    }
+    bump(mut p)
+    add_expr(mut p, .Nothing)
+}
+
+const UNIT_WORDS: [str; 8] = ["wei", "gwei", "ether", "seconds", "minutes", "hours", "days", "weeks"]
+
+priv fn is_unit_word(s: str) -> bool {
+    for i in 0..UNIT_WORDS.len() {
+        let w: str = UNIT_WORDS[i]
+        if s == w { return true }
+    }
+    false
+}
+
+/// Multiplies a literal by its denomination, keeping the result as decimal text.
+priv fn scale_literal(text: str, unit: str) -> str {
+    let scale: u64 = match unit {
+        "wei" => 1,
+        "gwei" => 1_000_000_000,
+        "seconds" => 1,
+        "minutes" => 60,
+        "hours" => 3600,
+        "days" => 86400,
+        "weeks" => 604800,
+        _ => 0,
+    }
+    let base = uint.U256.parse(text) ?? uint.U256.ZERO
+    let scaled = if unit == "ether" {
+        uint.U256.wrapping_mul(base, uint.U256.wrapping_pow(uint.U256.from_u64(10), 18))
+    } else {
+        uint.U256.wrapping_mul_u64(base, scale)
+    }
+    "$scaled"
+}
+
+// ----------------------------------------------------------------- statements
+
+priv fn parse_block(mut p: Parser) -> Vec<u64> {
+    let body: Vec<u64> = []
+    let _ = eat(mut p, "{")
+    loop () {
+        if done(p) || is_at(p, "}") { break }
+        body.push(parse_stmt(mut p))
+        continue()
+    }
+    let _ = eat(mut p, "}")
+    body
+}
+
+/// Parses one statement, or a brace-wrapped block as a single `Block`.
+priv fn parse_stmt(mut p: Parser) -> u64 {
+    let line = line_at(p)
+    if is_at(p, "{") {
+        let body = parse_block(mut p)
+        return add_stmt(mut p, .Block { body, line })
+    }
+    if is_at(p, ";") {
+        bump(mut p)
+        return add_stmt(mut p, .Block { body: [], line })
+    }
+    if is_at(p, "_") && is_ahead(p, 1, ";") {
+        bump(mut p)
+        bump(mut p)
+        return add_stmt(mut p, .Placeholder { line })
+    }
+    if is_at(p, "if") {
+        bump(mut p)
+        let _ = eat(mut p, "(")
+        let cond = parse_expr(mut p)
+        let _ = eat(mut p, ")")
+        let then_body: Vec<u64> = [parse_stmt(mut p)]
+        let else_body: Vec<u64> = if eat(mut p, "else") { [parse_stmt(mut p)] } else { [] }
+        return add_stmt(mut p, .If { cond, then_body, else_body, line })
+    }
+    if is_at(p, "while") {
+        bump(mut p)
+        let _ = eat(mut p, "(")
+        let cond = parse_expr(mut p)
+        let _ = eat(mut p, ")")
+        let body: Vec<u64> = [parse_stmt(mut p)]
+        return add_stmt(mut p, .While { cond, body, line })
+    }
+    if is_at(p, "for") {
+        bump(mut p)
+        let _ = eat(mut p, "(")
+        let init: Option<u64> = if is_at(p, ";") {
+            bump(mut p)
+            .None
+        } else {
+            .Some(parse_stmt(mut p))
+        }
+        let cond: Option<u64> = if is_at(p, ";") { .None } else { .Some(parse_expr(mut p)) }
+        let _ = eat(mut p, ";")
+        let step: Option<u64> = if is_at(p, ")") { .None } else { .Some(parse_simple_stmt(mut p, line)) }
+        let _ = eat(mut p, ")")
+        let body: Vec<u64> = [parse_stmt(mut p)]
+        return add_stmt(mut p, .For { init, cond, step, body, line })
+    }
+    if is_at(p, "do") {
+        bump(mut p)
+        let body: Vec<u64> = [parse_stmt(mut p)]
+        let _ = eat(mut p, "while")
+        let _ = eat(mut p, "(")
+        let cond = parse_expr(mut p)
+        let _ = eat(mut p, ")")
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .While { cond, body, line })
+    }
+    if is_at(p, "unchecked") {
+        bump(mut p)
+        let body = parse_block(mut p)
+        return add_stmt(mut p, .Unchecked { body, line })
+    }
+    if is_at(p, "return") {
+        bump(mut p)
+        let value: Option<u64> = if is_at(p, ";") { .None } else { .Some(parse_expr(mut p)) }
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .Return { value, line })
+    }
+    if is_at(p, "break") {
+        bump(mut p)
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .Break { line })
+    }
+    if is_at(p, "continue") {
+        bump(mut p)
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .Continue { line })
+    }
+    if is_at(p, "emit") {
+        bump(mut p)
+        let name = take(mut p)
+        if is_at(p, "(") { skip_balanced(mut p) }
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .Emit { name, line })
+    }
+    if is_at(p, "revert") {
+        bump(mut p)
+        if kind_at(p) is .Ident { bump(mut p) }
+        if is_at(p, "(") { skip_balanced(mut p) }
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .Revert { line })
+    }
+    // `try f() returns (T x) { ... } catch { ... }`: keep the call and the success block so
+    // detectors can still see them (crytic/slither#3198). The catch blocks are skipped.
+    if is_at(p, "try") {
+        bump(mut p)
+        let call = parse_expr(mut p)
+        let names: Vec<str> = []
+        let types: Vec<str> = []
+        if is_at(p, "returns") {
+            bump(mut p)
+            let got = parse_params(mut p)
+            for i in 0..got.len() {
+                names.push(got[i].name.clone())
+                types.push(got[i].ty.clone())
+            }
+        }
+        let body: Vec<u64> = if is_at(p, "{") { parse_block(mut p) } else { [] }
+        loop () {
+            if !is_at(p, "catch") { break }
+            bump(mut p)
+            if kind_at(p) is .Ident { bump(mut p) }
+            if is_at(p, "(") { skip_balanced(mut p) }
+            if is_at(p, "{") { skip_balanced(mut p) }
+            continue()
+        }
+        let outer: Vec<u64> = []
+        let first: Option<u64> = .Some(call)
+        if names.len() > 0 {
+            outer.push(add_stmt(mut p, .VarDecl {
+                ty: types[0].clone(),
+                name: names[0].clone(),
+                init: first,
+                line,
+            }))
+            for i in 1..names.len() {
+                outer.push(add_stmt(mut p, .VarDecl {
+                    ty: types[i].clone(),
+                    name: names[i].clone(),
+                    init: .None,
+                    line,
+                }))
+            }
+        } else {
+            outer.push(add_stmt(mut p, .Eval { expr: call, line }))
+        }
+        for i in 0..body.len() {
+            outer.push(body[i])
+        }
+        return add_stmt(mut p, .Block { body: outer, line })
+    }
+    if is_at(p, "assembly") {
+        let text = take(mut p)
+        loop () {
+            if done(p) || is_at(p, "{") { break }
+            bump(mut p)
+            continue()
+        }
+        if is_at(p, "{") { skip_balanced(mut p) }
+        let _ = eat(mut p, ";")
+        return add_stmt(mut p, .Unsupported { text, line })
+    }
+    let s = parse_simple_stmt(mut p, line)
+    let _ = eat(mut p, ";")
+    s
+}
+
+/// A declaration, assignment or bare expression, without its terminator.
+priv fn parse_simple_stmt(mut p: Parser, line: u64) -> u64 {
+    if is_tuple_decl(p) { return parse_tuple_decl(mut p, line) }
+    if looks_like_decl(p) {
+        let ty = parse_type(mut p)
+        let name = take(mut p)
+        let init: Option<u64> = if eat(mut p, "=") { .Some(parse_expr(mut p)) } else { .None }
+        return add_stmt(mut p, .VarDecl { ty, name, init, line })
+    }
+    let pre_incr = is_at(p, "++") || is_at(p, "--")
+    let incr_add = is_at(p, "++")
+    let target = parse_expr(mut p)
+    if pre_incr {
+        let one = add_expr(mut p, .Num { text: "1" })
+        let op: Option<slithered.ast.Op> = if incr_add { .Some(.Add) } else { .Some(.Sub) }
+        return add_stmt(mut p, .Assign { target, op, value: one, line })
+    }
+    if is_at(p, "=") {
+        bump(mut p)
+        let value = parse_expr(mut p)
+        return add_stmt(mut p, .Assign { target, op: .None, value, line })
+    }
+    let compound: Option<slithered.ast.Op> = if is_at(p, "+=") {
+        .Some(.Add)
+    } else if is_at(p, "-=") {
+        .Some(.Sub)
+    } else if is_at(p, "*=") {
+        .Some(.Mul)
+    } else if is_at(p, "/=") {
+        .Some(.Div)
+    } else {
+        .None
+    }
+    if compound is .Some(op) {
+        bump(mut p)
+        let value = parse_expr(mut p)
+        return add_stmt(mut p, .Assign { target, op: .Some(op), value, line })
+    }
+    // `x++;` and `x--;` were absorbed by parse_postfix, so recover the step here.
+    if p.at > 0 && (p.toks[p.at - 1].text == "++" || p.toks[p.at - 1].text == "--") {
+        let add = p.toks[p.at - 1].text == "++"
+        let one = add_expr(mut p, .Num { text: "1" })
+        let op: Option<slithered.ast.Op> = if add { .Some(.Add) } else { .Some(.Sub) }
+        return add_stmt(mut p, .Assign { target, op, value: one, line })
+    }
+    add_stmt(mut p, .Eval { expr: target, line })
+}
+
+/// `(bool ok, bytes memory data) = ...` or `(a, b) = ...`.
+priv fn is_tuple_decl(p: Parser) -> bool {
+    if !is_at(p, "(") { return false }
+    loop (i: u64 = 1, depth: u64 = 1) {
+        if p.at + i >= p.toks.len() { break false }
+        let t = ahead_text(p, i)
+        if t == "(" { continue(i + 1, depth + 1) }
+        if t == ")" {
+            if depth == 1 { break is_ahead(p, i + 1, "=") && !is_ahead(p, i + 2, "=") }
+            continue(i + 1, depth - 1)
+        }
+        continue(i + 1, depth)
+    }
+}
+
+priv fn parse_tuple_decl(mut p: Parser, line: u64) -> u64 {
+    let _ = eat(mut p, "(")
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    loop () {
+        if done(p) || is_at(p, ")") { break }
+        if is_at(p, ",") {
+            bump(mut p)
+            continue()
+        }
+        let ty = parse_type(mut p)
+        if kind_at(p) is .Ident && !is_at(p, ",") {
+            names.push(take(mut p))
+            types.push(ty)
+        } else {
+            // A bare name on the left of `=`: it is an existing variable, not a declaration.
+            names.push(ty)
+            types.push("")
+        }
+        continue()
+    }
+    let _ = eat(mut p, ")")
+    let _ = eat(mut p, "=")
+    let value = parse_expr(mut p)
+    let first: Option<u64> = .Some(value)
+    let head_name = if names.len() > 0 { names[0].clone() } else { "_" }
+    let head_ty = if types.len() > 0 { types[0].clone() } else { "" }
+    let id = add_stmt(mut p, .VarDecl { ty: head_ty, name: head_name, init: first, line })
+    for i in 1..names.len() {
+        let _ = add_stmt(mut p, .VarDecl { ty: types[i].clone(), name: names[i].clone(), init: .None, line })
+    }
+    id
+}
+
+priv fn looks_like_decl(p: Parser) -> bool {
+    if !(kind_at(p) is .Ident) { return false }
+    let head = text_at(p)
+    if is_keyword(head) { return false }
+    if head == "mapping" { return true }
+    loop (i: u64 = 1, depth: u64 = 0) {
+        if p.at + i >= p.toks.len() { break false }
+        let t = ahead_text(p, i)
+        if depth > 0 {
+            if t == "[" { continue(i + 1, depth + 1) }
+            if t == "]" { continue(i + 1, depth - 1) }
+            continue(i + 1, depth)
+        }
+        if t == "[" { continue(i + 1, 1) }
+        if t == "." && kind_ahead(p, i + 1) is .Ident { continue(i + 2, 0) }
+        if kind_ahead(p, i) is .Ident && is_location(t) { continue(i + 1, 0) }
+        break kind_ahead(p, i) is .Ident && !is_keyword(t) && is_declarator(p, i)
+    }
+}
+
+/// After the type and the declared name comes `=` or the statement end.
+priv fn is_declarator(p: Parser, i: u64) -> bool {
+    let after = ahead_text(p, i + 1)
+    after == "=" || after == ";" || after == ")"
+}
+
+const KEYWORDS: [str; 18] = [
+    "if", "else", "for", "while", "do", "return", "break", "continue", "emit", "revert",
+    "require", "assert", "delete", "new", "unchecked", "try", "assembly", "this",
+]
+
+priv fn is_keyword(s: str) -> bool {
+    for i in 0..KEYWORDS.len() {
+        let w: str = KEYWORDS[i]
+        if s == w { return true }
+    }
+    false
+}
+
+// ------------------------------------------------------------------ top level
+
+priv fn parse_params(mut p: Parser) -> Vec<slithered.ast.Param> {
+    let out: Vec<slithered.ast.Param> = []
+    let _ = eat(mut p, "(")
+    loop () {
+        if done(p) || is_at(p, ")") { break }
+        if is_at(p, ",") {
+            bump(mut p)
+            continue()
+        }
+        let ty = parse_type(mut p)
+        let name = if kind_at(p) is .Ident && !is_at(p, ",") { take(mut p) } else { "" }
+        out.push(slithered.ast.Param { ty, name })
+        continue()
+    }
+    let _ = eat(mut p, ")")
+    out
+}
+
+priv fn parse_func(mut p: Parser, kind: str, line: u64) -> slithered.ast.Func {
+    let name = if kind == "constructor" {
+        "constructor"
+    } else if kind == "fallback" || kind == "receive" {
+        kind.clone()
+    } else if kind_at(p) is .Ident {
+        take(mut p)
+    } else {
+        ""
+    }
+    let params = if is_at(p, "(") { parse_params(mut p) } else { [] }
+    let vis: slithered.ast.Visibility = .Default
+    let mutability: slithered.ast.Mutability = .NonPayable
+    let modifiers: Vec<str> = []
+    let returns: Vec<slithered.ast.Param> = []
+    let state = loop (v: slithered.ast.Visibility = vis, m: slithered.ast.Mutability = mutability) {
+        if done(p) || is_at(p, "{") || is_at(p, ";") { break (v, m) }
+        let word = text_at(p)
+        if word == "public" {
+            bump(mut p)
+            continue(.Public, m)
+        }
+        if word == "private" {
+            bump(mut p)
+            continue(.Private, m)
+        }
+        if word == "internal" {
+            bump(mut p)
+            continue(.Internal, m)
+        }
+        if word == "external" {
+            bump(mut p)
+            continue(.External, m)
+        }
+        if word == "payable" {
+            bump(mut p)
+            continue(v, .Payable)
+        }
+        if word == "view" || word == "constant" {
+            bump(mut p)
+            continue(v, .View)
+        }
+        if word == "pure" {
+            bump(mut p)
+            continue(v, .Pure)
+        }
+        if word == "returns" {
+            bump(mut p)
+            let got = parse_params(mut p)
+            for i in 0..got.len() {
+                returns.push(slithered.ast.Param { ty: got[i].ty.clone(), name: got[i].name.clone() })
+            }
+            continue(v, m)
+        }
+        if word == "override" || word == "virtual" {
+            bump(mut p)
+            if is_at(p, "(") { skip_balanced(mut p) }
+            continue(v, m)
+        }
+        if kind_at(p) is .Ident {
+            modifiers.push(take(mut p))
+            if is_at(p, "(") { skip_balanced(mut p) }
+            continue(v, m)
+        }
+        bump(mut p)
+        continue(v, m)
+    }
+    let has_body = is_at(p, "{")
+    let body = if has_body {
+        parse_block(mut p)
+    } else {
+        let _ = eat(mut p, ";")
+        []
+    }
+    slithered.ast.Func {
+        name,
+        params,
+        returns,
+        vis: state.0,
+        mutability: state.1,
+        modifiers,
+        body,
+        has_body,
+        is_constructor: kind == "constructor",
+        is_modifier: kind == "modifier",
+        line,
+    }
+}
+
+priv fn parse_state_var(mut p: Parser, line: u64) -> slithered.ast.StateVar {
+    let ty = parse_type(mut p)
+    let vis = loop (
+        v: slithered.ast.Visibility = .Default,
+        c: bool = false,
+        im: bool = false,
+    ) {
+        let word = text_at(p)
+        if word == "public" {
+            bump(mut p)
+            continue(.Public, c, im)
+        }
+        if word == "private" {
+            bump(mut p)
+            continue(.Private, c, im)
+        }
+        if word == "internal" {
+            bump(mut p)
+            continue(.Internal, c, im)
+        }
+        if word == "constant" {
+            bump(mut p)
+            continue(v, true, im)
+        }
+        if word == "immutable" {
+            bump(mut p)
+            continue(v, c, true)
+        }
+        if word == "override" {
+            bump(mut p)
+            continue(v, c, im)
+        }
+        break (v, c, im)
+    }
+    let name = if kind_at(p) is .Ident { take(mut p) } else { "" }
+    let init: Option<u64> = if eat(mut p, "=") { .Some(parse_expr(mut p)) } else { .None }
+    let _ = eat(mut p, ";")
+    slithered.ast.StateVar {
+        ty,
+        name,
+        vis: vis.0,
+        is_constant: vis.1,
+        is_immutable: vis.2,
+        init,
+        line,
+    }
+}
+
+priv fn parse_contract(mut p: Parser, kind: str, line: u64) -> slithered.ast.Contract {
+    let name = if kind_at(p) is .Ident { take(mut p) } else { "" }
+    let bases: Vec<str> = []
+    if eat(mut p, "is") {
+        loop () {
+            if done(p) || is_at(p, "{") { break }
+            if kind_at(p) is .Ident {
+                bases.push(take(mut p))
+                if is_at(p, "(") { skip_balanced(mut p) }
+                let _ = eat(mut p, ",")
+                continue()
+            }
+            bump(mut p)
+            continue()
+        }
+    }
+    let state: Vec<slithered.ast.StateVar> = []
+    let funcs: Vec<slithered.ast.Func> = []
+    let events: Vec<str> = []
+    let event_params: Vec<str> = []
+    let _ = eat(mut p, "{")
+    loop () {
+        if done(p) || is_at(p, "}") { break }
+        let item_line = line_at(p)
+        let word = text_at(p)
+        if word == "function" {
+            bump(mut p)
+            funcs.push(parse_func(mut p, "function", item_line))
+            continue()
+        }
+        if word == "constructor" {
+            bump(mut p)
+            funcs.push(parse_func(mut p, "constructor", item_line))
+            continue()
+        }
+        if word == "modifier" {
+            bump(mut p)
+            funcs.push(parse_func(mut p, "modifier", item_line))
+            continue()
+        }
+        if word == "fallback" || word == "receive" {
+            bump(mut p)
+            funcs.push(parse_func(mut p, word, item_line))
+            continue()
+        }
+        if word == "event" {
+            bump(mut p)
+            if kind_at(p) is .Ident {
+                events.push(take(mut p))
+                event_params.push(if is_at(p, "(") { balanced_text(mut p) } else { "" })
+            }
+            skip_to_semi(mut p)
+            continue()
+        }
+        if word == "error" || word == "using" {
+            bump(mut p)
+            skip_to_semi(mut p)
+            continue()
+        }
+        if word == "struct" || word == "enum" {
+            bump(mut p)
+            if kind_at(p) is .Ident { bump(mut p) }
+            if is_at(p, "{") { skip_balanced(mut p) }
+            let _ = eat(mut p, ";")
+            continue()
+        }
+        if word == "type" && kind_ahead(p, 1) is .Ident && is_ahead(p, 2, "is") {
+            bump(mut p)
+            skip_to_semi(mut p)
+            continue()
+        }
+        if word == "}" {
+            break
+        }
+        state.push(parse_state_var(mut p, item_line))
+        continue()
+    }
+    let _ = eat(mut p, "}")
+    slithered.ast.Contract {
+        name,
+        kind: kind.clone(),
+        bases,
+        state,
+        funcs,
+        events,
+        event_params,
+        line,
+    }
+}
+
+/// Parses one Solidity file into a `Unit`.
+pub fn file(path: str, src: str) -> slithered.ast.Unit {
+    let p = Parser { toks: slithered.lex.scan(src), at: 0, exprs: [], stmts: [], notes: [] }
+    let contracts: Vec<slithered.ast.Contract> = []
+    let pragma = ""
+    let pragma_line: u64 = 0
+    loop () {
+        if done(p) { break }
+        let line = line_at(p)
+        let word = text_at(p)
+        if word == "pragma" {
+            bump(mut p)
+            let text = ""
+            loop () {
+                if done(p) || is_at(p, ";") { break }
+                text.push(take(mut p))
+                continue()
+            }
+            let _ = eat(mut p, ";")
+            if pragma == "" {
+                pragma = text
+                pragma_line = line
+            }
+            continue()
+        }
+        if word == "import" {
+            bump(mut p)
+            skip_to_semi(mut p)
+            continue()
+        }
+        if word == "contract" || word == "library" || word == "interface" {
+            bump(mut p)
+            contracts.push(parse_contract(mut p, word, line))
+            continue()
+        }
+        if word == "abstract" {
+            bump(mut p)
+            let _ = eat(mut p, "contract")
+            contracts.push(parse_contract(mut p, "abstract", line))
+            continue()
+        }
+        if word == "function" {
+            bump(mut p)
+            let free = parse_func(mut p, "function", line)
+            let holder = slithered.ast.Contract {
+                name: "",
+                kind: "file",
+                bases: [],
+                state: [],
+                funcs: [free],
+                events: [],
+                event_params: [],
+                line,
+            }
+            contracts.push(holder)
+            continue()
+        }
+        if word == "struct" || word == "enum" {
+            bump(mut p)
+            if kind_at(p) is .Ident { bump(mut p) }
+            if is_at(p, "{") { skip_balanced(mut p) }
+            let _ = eat(mut p, ";")
+            continue()
+        }
+        bump(mut p)
+        continue()
+    }
+    slithered.ast.Unit {
+        path: path.clone(),
+        pragma,
+        pragma_line,
+        contracts,
+        exprs: std.mem.take(mut p.exprs),
+        stmts: std.mem.take(mut p.stmts),
+        notes: std.mem.take(mut p.notes),
+    }
+}

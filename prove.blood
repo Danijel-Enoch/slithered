@@ -1,0 +1,383 @@
+namespace slithered.prove
+
+/// Bounds for the symbolic search.
+@derive(Copy)
+pub struct Options {
+    pub max_paths: u64
+    pub max_steps: u64
+    pub probes: u64
+    pub seed: u64
+    pub sender: uint.U256
+}
+
+pub fn Options.standard() -> Options {
+    Options {
+        max_paths: 256,
+        max_steps: 200_000,
+        probes: 512,
+        seed: 0,
+        sender: slithered.interp.addr(1),
+    }
+}
+
+/// The concrete inputs that break a check.
+pub struct Model {
+    pub names: Vec<str>
+    pub values: Vec<uint.U256>
+}
+
+/// One checked function and what the search found.
+pub struct Check {
+    pub notes: Vec<str>
+    pub func: str
+    pub paths: u64
+    pub broken: bool
+    pub why: str
+    pub model: Model
+    pub exhausted: bool
+    pub hit_bound: bool
+    pub all_reverted: bool
+}
+
+pub struct Report {
+    pub contract: str
+    pub checks: Vec<Check>
+    pub notes: Vec<str>
+}
+
+/// True for a function the prover should check: halmos' `check_`/`prove_` naming, plus
+/// Echidna's argument-free boolean properties (crytic/echidna#1537).
+pub fn is_target(f: slithered.ast.Func) -> bool {
+    if !f.has_body || f.is_modifier || f.is_constructor { return false }
+    f.name.starts_with("check_")
+        || f.name.starts_with("prove_")
+        || slithered.fuzz.is_property(f)
+}
+
+/// Collects the integer literals a function mentions, plus values derived from them.
+/// A constraint like `x * y != 391` or `x & 0xff != 0x42` is unreachable for a linear
+/// solver but trivial once 17, 23 and 0x42 are in the candidate pool.
+pub fn literal_pool(u: slithered.ast.Unit, f: slithered.ast.Func) -> Vec<uint.U256> {
+    let fl = slithered.flow.Flow.of(u, f)
+    let pool: Vec<uint.U256> = []
+    for i in 0..fl.expr_ids.len() {
+        if u.exprs[fl.expr_ids[i]] is .Num { text } {
+            let n = slithered.interp.parse_literal(text)
+            add_candidate(mut pool, n)
+            add_candidate(mut pool, uint.U256.wrapping_sub(n, uint.U256.ONE))
+            add_candidate(mut pool, uint.U256.wrapping_add(n, uint.U256.ONE))
+            add_divisors(mut pool, n)
+        }
+    }
+    pool
+}
+
+priv fn add_candidate(mut pool: Vec<uint.U256>, n: uint.U256) {
+    if pool.len() >= 64 { return }
+    for i in 0..pool.len() {
+        if pool[i] == n { return }
+    }
+    pool.push(n)
+}
+
+/// Divisor pairs of a small literal, so a product constraint can be met.
+priv fn add_divisors(mut pool: Vec<uint.U256>, n: uint.U256) {
+    let small = uint.U256.to_u64_saturating(n)
+    if small < 2 || small > 1_000_000 { return }
+    loop (d: u64 = 2) {
+        if d * d > small { break }
+        if small % d == 0 {
+            add_candidate(mut pool, uint.U256.from_u64(d))
+            add_candidate(mut pool, uint.U256.from_u64(small / d))
+        }
+        continue(d + 1)
+    }
+}
+
+/// Runs every `check_`/`prove_` function in a contract.
+pub fn run(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Options,
+) -> Report {
+    let report = Report { contract: c.name.clone(), checks: [], notes: [] }
+    for i in 0..c.funcs.len() {
+        if !is_target(c.funcs[i]) { continue }
+        let done = check(u, c, c.funcs[i], opts)
+        slithered.interp.merge_notes(mut report.notes, done.notes)
+        report.checks.push(done)
+    }
+    if report.checks.len() == 0 {
+        report.notes.push("no `check_` or `prove_` functions found")
+    }
+    report
+}
+
+/// Explores one function's reachable paths, looking for a failing assertion.
+pub fn check(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    opts: Options,
+) -> Check {
+    let names: Vec<str> = []
+    for i in 0..f.params.len() {
+        names.push(f.params[i].name.clone())
+    }
+    let outcome = Check {
+        notes: [],
+        func: f.name.clone(),
+        paths: 0,
+        broken: false,
+        why: "",
+        model: Model { names: names.clone(), values: [] },
+        exhausted: false,
+        hit_bound: false,
+        all_reverted: true,
+    }
+    let pool = literal_pool(u, f)
+    let queue: Vec<Vec<uint.U256>> = [zeros(f.params.len())]
+    // Dedupe on the input vector, not the path: two runs can walk the same branches with
+    // different values, and the second one is exactly what lets the solver aim further.
+    let tried: Set<str> = []
+    let paths: Set<str> = []
+    let rng = std.rand.seeded(opts.seed)
+    let probes_left = opts.probes
+    let budget = opts.max_paths * 8
+    loop (steps_done: u64 = 0) {
+        if steps_done >= budget {
+            outcome.hit_bound = true
+            break
+        }
+        if queue.len() == 0 {
+            if probes_left == 0 {
+                outcome.exhausted = true
+                break
+            }
+            probes_left -= 1
+            queue.push(random_inputs(mut rng, f, pool))
+            continue(steps_done + 1)
+        }
+        if outcome.paths >= opts.max_paths {
+            outcome.hit_bound = true
+            break
+        }
+        let inputs = queue.pop() ?? []
+        let key = inputs_key(inputs)
+        if tried.contains(key) { continue(steps_done + 1) }
+        tried.insert(key)
+        let m = slithered.interp.Machine.new(!slithered.fuzz.pre_0_8(u))
+        m.max_steps = opts.max_steps
+        slithered.interp.Machine.set_balance(
+            mut m, opts.sender, uint.U256.from_u64(1_000_000_000_000_000_000),
+        )
+        let _ = slithered.interp.deploy(mut m, u, c, opts.sender)
+        let halt = slithered.interp.invoke(
+            mut m, u, c, f, inputs, opts.sender, uint.U256.ZERO, true,
+        )
+        let sig = path_signature(m)
+        if !paths.contains(sig) {
+            paths.insert(sig)
+            outcome.paths += 1
+        }
+        if halt is .Panic {
+            outcome.broken = true
+            outcome.why = m.reason.clone()
+            outcome.model = Model { names: names.clone(), values: inputs.clone() }
+            break
+        }
+        // A boolean property must hold, not merely avoid panicking.
+        if slithered.fuzz.is_property(f) && halt is .Ok && !slithered.interp.Val.is_true(m.ret) {
+            outcome.broken = true
+            outcome.why = "${f.name} returned false"
+            outcome.model = Model { names: names.clone(), values: inputs.clone() }
+            break
+        }
+        if halt is .Ok { outcome.all_reverted = false }
+        if halt is .Budget { outcome.hit_bound = true }
+        slithered.interp.merge_notes(mut outcome.notes, m.notes)
+        for bi in 0..m.branches.len() {
+            let candidates = flips(m, bi, inputs)
+            for k in 0..candidates.len() {
+                if queue.len() < 4096 { queue.push(candidates[k].clone()) }
+            }
+        }
+        continue(steps_done + 1)
+    }
+    outcome
+}
+
+/// A stable key for one input vector.
+priv fn inputs_key(inputs: Vec<uint.U256>) -> str {
+    let s = ""
+    for i in 0..inputs.len() {
+        s.push("${inputs[i]}")
+        s.push(",")
+    }
+    s
+}
+
+priv fn zeros(n: u64) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    for i in 0..n {
+        out.push(uint.U256.ZERO)
+    }
+    out
+}
+
+priv fn random_inputs(
+    mut rng: std.rand.Rng,
+    f: slithered.ast.Func,
+    pool: Vec<uint.U256>,
+) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    for i in 0..f.params.len() {
+        // Draw from the function's own constants most of the time.
+        if pool.len() > 0 && std.rand.Rng.below(mut rng, 100) < 70 {
+            out.push(pool[std.rand.Rng.below(mut rng, pool.len())])
+            continue
+        }
+        out.push(match std.rand.Rng.below(mut rng, 6) {
+            0 => uint.U256.ZERO,
+            1 => uint.U256.ONE,
+            2 => uint.U256.MAX,
+            3 => uint.U256.from_u64(std.rand.Rng.below(mut rng, 1000)),
+            4 => uint.U256.wrapping_shl(uint.U256.ONE, 128),
+            _ => uint.U256.from_u64(std.rand.Rng.next(mut rng)),
+        })
+    }
+    out
+}
+
+/// Two runs that cross the same comparisons the same way took the same path.
+priv fn path_signature(m: slithered.interp.Machine) -> str {
+    let s = ""
+    for i in 0..m.branches.len() {
+        s.push(if m.branches[i].taken { "1" } else { "0" })
+    }
+    s
+}
+
+/// Builds the inputs that should take branch `idx` the other way, one candidate per
+/// symbolic input in the branch's linear form: `a + b == k` needs `b` moved when `a` is
+/// pinned by an earlier assumption.
+pub fn flips(
+    m: slithered.interp.Machine,
+    idx: u64,
+    inputs: Vec<uint.U256>,
+) -> Vec<Vec<uint.U256>> {
+    let out: Vec<Vec<uint.U256>> = []
+    let count = var_count(m, idx)
+    for which in 0..count {
+        let got = flip_via(m, idx, inputs, which)
+        if got is .Some(vec) { out.push(vec) }
+    }
+    out
+}
+
+priv fn var_count(m: slithered.interp.Machine, idx: u64) -> u64 {
+    let b = m.branches[idx]
+    let sym = if b.lhs_sym is .Some(_) { b.lhs_sym } else { b.rhs_sym }
+    let .Some(li) = sym else { return 0 }
+    m.lins[li].vars.len()
+}
+
+/// Flips branch `idx` by moving the `which`-th variable of its linear form.
+pub fn flip_via(
+    m: slithered.interp.Machine,
+    idx: u64,
+    inputs: Vec<uint.U256>,
+    which: u64,
+) -> Option<Vec<uint.U256>> {
+    let b = m.branches[idx]
+    let want = !b.taken
+    let sym: Option<u64> = .None
+    let side = uint.U256.ZERO
+    let other = uint.U256.ZERO
+    let op: slithered.ast.Op = b.op
+    if b.lhs_sym is .Some(_) {
+        sym = b.lhs_sym
+        side = b.lhs
+        other = b.rhs
+    } else if b.rhs_sym is .Some(_) {
+        sym = b.rhs_sym
+        side = b.rhs
+        other = b.lhs
+        op = mirror(b.op)
+    } else {
+        return .None
+    }
+    let .Some(li) = sym else { return .None }
+    let target = desired(op, want, other) ?? return .None
+    let delta = uint.U256.wrapping_sub(target, side)
+    let lin = m.lins[li]
+    if !lin.ok || lin.vars.len() == 0 { return .None }
+    if which >= lin.vars.len() { return .None }
+    let pick = which
+    let coef = lin.coefs[pick]
+    let var = lin.vars[pick]
+    if var >= inputs.len() { return .None }
+    let stride = if coef == uint.U256.ONE {
+        delta
+    } else if coef == uint.U256.wrapping_neg(uint.U256.ONE) {
+        uint.U256.wrapping_neg(delta)
+    } else if uint.U256.is_zero(coef) {
+        return .None
+    } else {
+        uint.U256.div(delta, coef) ?? return .None
+    }
+    let out = inputs.clone()
+    out[var] = uint.U256.wrapping_add(inputs[var], stride)
+    .Some(out)
+}
+
+priv fn mirror(op: slithered.ast.Op) -> slithered.ast.Op {
+    match op {
+        .Lt => .Gt,
+        .Gt => .Lt,
+        .Le => .Ge,
+        .Ge => .Le,
+        _ => op,
+    }
+}
+
+/// The value the symbolic side needs so that `side op other` becomes `want`.
+priv fn desired(
+    op: slithered.ast.Op,
+    want: bool,
+    other: uint.U256,
+) -> Option<uint.U256> {
+    let up = up_one(other) ?? return .None
+    match op {
+        .Eq => if want { .Some(other) } else { .Some(up) },
+        .Ne => if want { .Some(up) } else { .Some(other) },
+        .Lt => if want { down_one(other) } else { .Some(other) },
+        .Le => if want { .Some(other) } else { .Some(up) },
+        .Gt => if want { .Some(up) } else { .Some(other) },
+        .Ge => if want { .Some(other) } else { down_one(other) },
+        _ => .None,
+    }
+}
+
+priv fn up_one(x: uint.U256) -> Option<uint.U256> {
+    if x == uint.U256.MAX { return .None }
+    .Some(uint.U256.wrapping_add(x, uint.U256.ONE))
+}
+
+priv fn down_one(x: uint.U256) -> Option<uint.U256> {
+    if uint.U256.is_zero(x) { return .None }
+    .Some(uint.U256.wrapping_sub(x, uint.U256.ONE))
+}
+
+/// Renders a counterexample the way halmos prints one.
+pub fn Model.show(mo: Model) -> str {
+    let s = ""
+    for i in 0..mo.values.len() {
+        if i > 0 { s.push(", ") }
+        let name: str = if i < mo.names.len() { mo.names[i].clone() } else { "arg" }
+        s.push(name)
+        s.push(" = ")
+        s.push("${mo.values[i]}")
+    }
+    s
+}

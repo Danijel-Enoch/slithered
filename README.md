@@ -1,0 +1,227 @@
+# slithered
+
+A smart-contract audit tool in [Blood](https://github.com/anomalyco/blood). One binary, three analyses
+over Solidity source:
+
+| Command | Does what | Comparable to |
+|---|---|---|
+| `slithered detect` | 28 static detectors, severity-ranked | Slither |
+| `slithered fuzz` | property fuzzing with call sequences and shrinking | Echidna |
+| `slithered prove` | bounded symbolic checking with counterexamples | Halmos |
+
+All three run on one parser and one interpreter, so a rule, a fuzz run and a proof all see the same
+program.
+
+## Build
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood test      # 57 tests
+blood lint      # 0 findings
+blood build     # -> ./slithered
+```
+
+Every command takes files **or directories** — a directory is searched recursively for `.sol`
+files, skipping `node_modules`, `lib/forge-std`, `/test/` and `/mocks/` by default
+(`--exclude-path` changes that). `--quiet` prints only the files that have something to say.
+
+```sh
+./slithered detect contracts/            # a whole tree
+./slithered all contracts/ --min medium  # all three analyses, medium and up
+```
+
+## detect — static analysis
+
+```sh
+./slithered detect examples/VulnerableBank.sol
+```
+
+```
+High (Medium confidence): State written after an external call
+  bank.withdraw at examples/VulnerableBank.sol:24  [reentrancy-eth]
+  `withdraw` calls `msg.sender.call` at line 23 and only then writes `balances[msg.sender]`;
+  the callee can re-enter before the write lands.
+
+High (High confidence): Anyone can destroy the contract
+  bank.Kill at examples/VulnerableBank.sol:32  [suicidal]
+  `Kill` is callable by anyone and reaches `selfdestruct`.
+...
+25 finding(s): 6 high, 2 medium, 3 low, 5 informational, 9 optimization
+```
+
+Options: `--json`, `--min <severity>`, `--exclude <rules>`, `--fail-on <severity>`.
+`./slithered detectors` prints every rule.
+
+### Rules
+
+50 detectors. The names match Slither's wherever the rule means the same thing, so output is
+comparable.
+
+**High** — `reentrancy-eth`, `suicidal`, `arbitrary-send-eth`, `arbitrary-send-erc20`,
+`controlled-delegatecall`, `unchecked-transfer`, `uninitialized-state`, `uninitialized-storage`,
+`controlled-array-length`, `encode-packed-collision`, `weak-prng`, `msg-value-loop`,
+`shadowing-state`, `unprotected-critical-write`
+
+**Medium** — `reentrancy-no-eth`, `unchecked-lowlevel`, `unchecked-send`,
+`divide-before-multiply`, `incorrect-equality`, `tx-origin`, `locked-ether`, `tautology`,
+`constant-function-asm`, `msg-value-in-nonpayable`, `balance-reliance`
+
+**Low** — `reentrancy-benign`, `reentrancy-events`, `missing-zero-check`, `timestamp`,
+`calls-loop`, `shadowing-local`, `shadowing-builtin`, `events-access`, `events-maths`,
+`incorrect-modifier`, `unchecked-arithmetic`
+
+**Informational / optimization** — `reentrancy-unlimited-gas`, `costly-loop`, `boolean-equal`,
+`low-level-calls`, `assembly`, `deprecated-standards`, `dead-code`, `unused-state`,
+`unused-event`, `unused-modifier`, `unindexed-event-address`, `block-count-duration`,
+`solc-version`, `naming-convention`, `constable-states`, `immutable-states`, `external-function`
+
+Reentrancy is split the way Slither splits it: a write the function already read before the call
+is `reentrancy-eth` (ether sent) or `reentrancy-no-eth`; a write it did not read first is
+`reentrancy-benign`; through `transfer`/`send`, whose 2300 gas stipend limits what re-entry can
+do, it is `reentrancy-unlimited-gas`. Rules that need to know whether a function is guarded count
+`only*`/`auth*`/`*owner*` modifiers and a `require(msg.sender == …)` in the body, and inherited
+members are resolved for contracts whose bases live in the same file.
+
+## fuzz — property fuzzing
+
+Properties are functions named `echidna_*` or `invariant_*` that take no arguments and return
+`bool`, exactly as in Echidna. Failing `assert`s and Solidity 0.8 arithmetic panics are reported
+too (Echidna's assertion mode); `--no-assertions` turns that off.
+
+```sh
+./slithered fuzz examples/TokenFuzz.sol
+```
+
+```
+fuzzing Token
+  echidna_balance_under_1000: FAILED
+
+property failed: echidna_balance_under_1000
+  echidna_balance_under_1000 returned false
+  call sequence (shrunk from 5 calls):
+    airdrop() from 1
+    backdoor(1) from 1
+```
+
+Each run deploys the contract fresh, sends a random sequence of transactions from three addresses,
+and checks every property after each one. A failing sequence is then shrunk — steps are dropped and
+arguments driven toward zero — until the shortest sequence that still breaks the property is left.
+Reverted transactions roll storage and balances back, as a real transaction would.
+
+Options: `--runs`, `--seq`, `--seed` (runs are fully reproducible), `--no-shrink`, `--contract`,
+`--json`.
+
+## prove — bounded symbolic checking
+
+Functions named `check_*` or `prove_*` are checked with symbolic arguments, following Halmos'
+convention. `require` is an assumption; a failing `assert` or an arithmetic panic is a
+counterexample.
+
+```sh
+./slithered prove examples/Checks.sol
+```
+
+```
+checking Checks
+  check_never_42: COUNTEREXAMPLE
+    assertion failed
+    x = 42
+    explored 2 path(s)
+  check_window: COUNTEREXAMPLE
+    assertion failed
+    x = 150
+    explored 3 path(s)
+  check_increment_grows: holds on all 2 reachable path(s)
+  check_cannot_empty: COUNTEREXAMPLE
+    assertion failed
+    amount = 10
+    explored 2 path(s)
+```
+
+`check_window` is the point of the mode: `x = 150` sits behind `require(x > 100)` and
+`require(x < 200)`, and no amount of random fuzzing finds it.
+
+The engine is **concolic**, not SMT-backed. Every value carries a linear form over the symbolic
+inputs. Each comparison the run crosses is recorded; to reach the other side of a branch the solver
+computes the input that puts the comparison on its boundary, and the candidate is then **replayed
+concretely**. So every counterexample it prints is a real execution, verified — never a solver
+artifact. Paths whose conditions are not linear (`x * y`, hashes, division by a variable) are
+covered by random probes instead.
+
+Options: `--max-paths` (default 256), `--probes`, `--seed`, `--contract`, `--json`.
+
+## Exit codes
+
+`0` clean · `1` findings or counterexamples · `2` bad usage or unreadable input. `detect` fails the
+build at Low and above by default; change it with `--fail-on`.
+
+## Measured against slither, echidna and halmos
+
+Full numbers, corpora, method and caveats: **[BENCHMARKS.md](BENCHMARKS.md)**.
+Reproduce with `./bench/run_all.sh`.
+
+| benchmark | their tool | slithered |
+|---|---|---|
+| **detect** vs slither — 10 contracts, Solidity 0.8 | 50 findings, 4.0 s | 60 findings, 0.005 s |
+| **detect** vs slither — [`not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts), 25 files, Solidity 0.4 | 385 findings, 20.6 s, 4 files failed to compile | 520 findings, 0.14 s, 0 failed |
+| **fuzz** vs echidna — 4 property contracts | 4/4 correct, 19.1 s | 4/4 correct, 0.08 s |
+| **prove** vs halmos — 11 symbolic checks | 10/11 correct, 2.4 s | 11/11 correct, 0.01 s |
+| false positives on OpenZeppelin, 264 audited files | — | 12 High, 25 Medium |
+
+On both detect corpora there is **no detector class slither reports that slithered misses**.
+
+Read [BENCHMARKS.md](BENCHMARKS.md) before quoting any of that. The short version: slither
+compiles and runs real cross-file taint analysis where slithered parses one file, so most of the
+speed gap is that difference rather than better engineering, and slithered is still narrower on
+`arbitrary-send-eth` and `controlled-array-length`. halmos is a genuine SMT prover; the one case
+slithered gets right and halmos does not is a hash-modelling artifact. Where slithered does win
+on merit — finding a deep-state bug echidna reports as passing at its default budget — it is
+because the comparison forced a coverage-guided corpus and bisection shrinking into the tool.
+
+## How it is put together
+
+| File | Job |
+|---|---|
+| `lex.blood` | Solidity tokenizer |
+| `ast.blood` | node types; expressions and statements live in per-file arenas |
+| `parse.blood` | contracts, state, functions, modifiers, statements, full expression precedence |
+| `flow.blood` | per-function facts: calls, writes, reads, loops, guards, in walk order |
+| `detect.blood` | the 28 rules |
+| `interp.blood` | 256-bit interpreter: storage, balances, modifiers, 0.8 overflow panics, rollback |
+| `fuzz.blood` | sequence generation, property checking, shrinking |
+| `prove.blood` | path exploration, branch flipping, counterexample models |
+| `report.blood` | console and JSON output |
+| `main.blood` | CLI |
+
+`detect` is purely syntactic, so it works on any file that parses. `fuzz` and `prove` execute the
+contract, so they need the subset below.
+
+## What it does not do
+
+Worth knowing before you trust a green result:
+
+- **One file at a time.** `import` is skipped. Bases *are* resolved when the parent is declared in
+  the same file, so inherited state, modifiers and functions are visible; a parent in another file
+  is not. This is the main reason `dead-code` and `uninitialized-state` are suppressed for
+  libraries and abstract contracts — "nothing here uses it" proves nothing about other files.
+- **A Solidity subset executes.** State variables, mappings, modifiers, `require`/`assert`,
+  control flow, arithmetic and low-level calls run. Structs, enums, dynamic arrays, `assembly`,
+  `try`/`catch` and `using … for` are parsed and skipped — a skipped statement is reported as "not
+  modelled" rather than silently treated as a no-op.
+- **No EVM.** There is no bytecode, no gas and no second contract. An external call moves ether and
+  returns success without running any callee code, so *reentrancy is found by `detect`, not by
+  `fuzz`*.
+- **`int256` is modelled as unsigned.** Signed comparisons and signed overflow are wrong.
+- **`prove` searches, it does not prove.** Its output says so: "no counterexample in N path(s)".
+  The search is exact for linear integer comparisons, uses the function's own constants as a
+  dictionary for non-linear and bitwise ones, and falls back to random probing beyond that. A
+  constraint with nothing to latch onto is simply not covered. For an actual proof, use Halmos.
+- **`fuzz` has no second contract.** A reentrancy harness that needs an attacker contract to call
+  back in cannot be expressed, which is why reentrancy is a `detect` finding here, not a `fuzz`
+  one.
+
+## License
+
+MIT.

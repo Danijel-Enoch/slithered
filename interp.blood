@@ -1,0 +1,1029 @@
+namespace slithered.interp
+
+/// A 256-bit value plus the linear form it carries, when it has one.
+@derive(Copy)
+pub struct Val {
+    pub n: uint.U256
+    pub sym: Option<u64>
+}
+
+/// A linear combination of symbolic inputs; `ok` drops once an operation is not linear.
+pub struct Lin {
+    pub vars: Vec<u64>
+    pub coefs: Vec<uint.U256>
+    pub ok: bool
+}
+
+/// A comparison the run went through, with enough detail to aim at its other side.
+pub struct Branch {
+    pub op: slithered.ast.Op
+    pub lhs: uint.U256
+    pub rhs: uint.U256
+    pub lhs_sym: Option<u64>
+    pub rhs_sym: Option<u64>
+    pub taken: bool
+    pub line: u64
+}
+
+/// How a call ended.
+@derive(Copy, Eq, Show)
+pub enum Halt {
+    Ok
+    Revert
+    Panic
+    Budget
+    Unsupported
+}
+
+/// Why a statement sequence stopped.
+@derive(Copy, Eq)
+priv enum Flow {
+    Normal
+    Returned
+    Broke
+    Continued
+    Stopped
+}
+
+/// Contract state, chain context and the symbolic trace of one run.
+pub struct Machine {
+    pub store: Map<str, Val>
+    pub balances: Map<str, uint.U256>
+    pub locals: Map<str, Val>
+    pub lins: Vec<Lin>
+    pub branches: Vec<Branch>
+    pub inputs: Vec<str>
+    pub input_vals: Vec<uint.U256>
+    pub sender: uint.U256
+    pub value: uint.U256
+    pub timestamp: uint.U256
+    pub number: uint.U256
+    pub origin: uint.U256
+    pub this_addr: uint.U256
+    pub steps: u64
+    pub max_steps: u64
+    pub depth: u64
+    pub halt: Halt
+    pub reason: str
+    pub ret: Val
+    pub checked: bool
+    pub unchecked_depth: u64
+    pub ext_calls: u64
+    pub notes: Vec<str>
+    pub covered: Set<u64>
+    priv mod_func: str
+    priv mod_idx: u64
+}
+
+/// A copy of everything a reverted call must put back.
+pub struct Snapshot {
+    pub store: Map<str, Val>
+    pub balances: Map<str, uint.U256>
+}
+
+pub fn Machine.snapshot(m: Machine) -> Snapshot {
+    Snapshot { store: m.store.clone(), balances: m.balances.clone() }
+}
+
+pub fn Machine.restore(mut m: Machine, move s: Snapshot) {
+    m.store = s.store
+    m.balances = s.balances
+}
+
+pub fn zero() -> Val { Val { n: uint.U256.ZERO, sym: .None } }
+
+pub fn word(n: uint.U256) -> Val { Val { n, sym: .None } }
+
+pub fn small(n: u64) -> Val { Val { n: uint.U256.from_u64(n), sym: .None } }
+
+pub fn truth(b: bool) -> Val { small(if b { 1 } else { 0 }) }
+
+pub fn Val.is_true(v: Val) -> bool { !uint.U256.is_zero(v.n) }
+
+/// A fresh machine with an empty chain state.
+pub fn Machine.new(checked: bool) -> Machine {
+    Machine {
+        store: Map.new(),
+        balances: Map.new(),
+        locals: Map.new(),
+        lins: [],
+        branches: [],
+        inputs: [],
+        input_vals: [],
+        sender: addr(1),
+        value: uint.U256.ZERO,
+        timestamp: uint.U256.from_u64(1_700_000_000),
+        number: uint.U256.from_u64(18_000_000),
+        origin: addr(1),
+        this_addr: addr(999),
+        steps: 0,
+        max_steps: 200_000,
+        depth: 0,
+        halt: .Ok,
+        reason: "",
+        ret: zero(),
+        checked,
+        unchecked_depth: 0,
+        ext_calls: 0,
+        notes: [],
+        covered: [],
+        mod_func: "",
+        mod_idx: 0,
+    }
+}
+
+/// Addresses are plain 256-bit numbers here.
+pub fn addr(n: u64) -> uint.U256 { uint.U256.from_u64(n) }
+
+pub fn key_of(n: uint.U256) -> str { "$n" }
+
+pub fn Machine.balance_of(m: Machine, who: uint.U256) -> uint.U256 {
+    m.balances.lookup(key_of(who)) ?? uint.U256.ZERO
+}
+
+pub fn Machine.set_balance(mut m: Machine, who: uint.U256, amount: uint.U256) {
+    m.balances.insert(key_of(who), amount)
+}
+
+// ------------------------------------------------------------------ symbols
+
+/// Declares a symbolic input and returns a value carrying it.
+pub fn Machine.input(mut m: Machine, name: str, n: uint.U256) -> Val {
+    let idx = m.inputs.len()
+    m.inputs.push(name.clone())
+    m.input_vals.push(n)
+    let lin = Lin { vars: [idx], coefs: [uint.U256.ONE], ok: true }
+    m.lins.push(lin)
+    Val { n, sym: .Some(m.lins.len() - 1) }
+}
+
+priv fn Machine.add_lin(mut m: Machine, move l: Lin) -> Option<u64> {
+    if !l.ok || l.vars.len() == 0 { return .None }
+    if m.lins.len() > 100_000 { return .None }
+    m.lins.push(move l)
+    .Some(m.lins.len() - 1)
+}
+
+priv fn Machine.lin_copy(m: Machine, sym: Option<u64>) -> Lin {
+    let .Some(i) = sym else { return Lin { vars: [], coefs: [], ok: false } }
+    Lin { vars: m.lins[i].vars.clone(), coefs: m.lins[i].coefs.clone(), ok: m.lins[i].ok }
+}
+
+/// Adds `b * scale` into `a`.
+priv fn lin_merge(mut a: Lin, b: Lin, scale: uint.U256) {
+    if !b.ok {
+        a.ok = false
+        return
+    }
+    for i in 0..b.vars.len() {
+        let v = b.vars[i]
+        let c = uint.U256.wrapping_mul(b.coefs[i], scale)
+        let at = find_var(a, v)
+        if at is .Some(j) {
+            a.coefs[j] = uint.U256.wrapping_add(a.coefs[j], c)
+        } else {
+            a.vars.push(v)
+            a.coefs.push(c)
+        }
+    }
+}
+
+priv fn find_var(l: Lin, v: u64) -> Option<u64> {
+    for i in 0..l.vars.len() {
+        if l.vars[i] == v { return .Some(i) }
+    }
+    .None
+}
+
+/// The linear form of `a op b`, when the operation keeps it linear.
+priv fn Machine.combine(mut m: Machine, op: slithered.ast.Op, a: Val, b: Val) -> Option<u64> {
+    if a.sym is .None && b.sym is .None { return .None }
+    match op {
+        .Add => {
+            let base = Lin { vars: [], coefs: [], ok: true }
+            if a.sym is .Some(_) {
+                let l = Machine.lin_copy(m, a.sym)
+                lin_merge(mut base, l, uint.U256.ONE)
+            }
+            if b.sym is .Some(_) {
+                let r = Machine.lin_copy(m, b.sym)
+                lin_merge(mut base, r, uint.U256.ONE)
+            }
+            Machine.add_lin(mut m, move base)
+        },
+        .Sub => {
+            let base = if a.sym is .Some(_) {
+                Machine.lin_copy(m, a.sym)
+            } else {
+                Lin { vars: [], coefs: [], ok: true }
+            }
+            if b.sym is .Some(_) {
+                let r = Machine.lin_copy(m, b.sym)
+                lin_merge(mut base, r, uint.U256.wrapping_neg(uint.U256.ONE))
+            }
+            Machine.add_lin(mut m, move base)
+        },
+        .Mul => {
+            // Linear only when one side is a plain constant.
+            if a.sym is .Some(_) && b.sym is .Some(_) { return .None }
+            if a.sym is .Some(_) {
+                let base = Machine.lin_copy(m, a.sym)
+                scale_lin(mut base, b.n)
+                return Machine.add_lin(mut m, move base)
+            }
+            let base = Machine.lin_copy(m, b.sym)
+            scale_lin(mut base, a.n)
+            Machine.add_lin(mut m, move base)
+        },
+        _ => .None,
+    }
+}
+
+priv fn scale_lin(mut l: Lin, by: uint.U256) {
+    for i in 0..l.coefs.len() {
+        l.coefs[i] = uint.U256.wrapping_mul(l.coefs[i], by)
+    }
+}
+
+// ------------------------------------------------------------------- deploy
+
+/// Writes the declared initial values and runs the constructor.
+pub fn deploy(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    deployer: uint.U256,
+) -> Halt {
+    m.sender = deployer
+    m.origin = deployer
+    m.value = uint.U256.ZERO
+    for i in 0..c.state.len() {
+        let v = c.state[i]
+        if v.name == "" { continue }
+        let init = if v.init is .Some(e) { eval(mut m, u, c, e) } else { zero() }
+        m.store.insert(v.name.clone(), init)
+    }
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].is_constructor {
+            m.locals.clear()
+            let _ = run_function(mut m, u, c, c.funcs[i], [])
+        }
+    }
+    m.halt
+}
+
+/// Calls one function with concrete arguments; symbolic shadows come from `symbolic`.
+pub fn invoke(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    args: Vec<uint.U256>,
+    sender: uint.U256,
+    value: uint.U256,
+    symbolic: bool,
+) -> Halt {
+    m.halt = .Ok
+    m.reason = ""
+    m.ret = zero()
+    m.steps = 0
+    m.depth = 0
+    m.sender = sender
+    m.origin = sender
+    m.value = value
+    m.locals.clear()
+    let snap = Machine.snapshot(m)
+    if !uint.U256.is_zero(value) {
+        // crytic/echidna#1556: a transaction cannot carry ether the sender does not hold.
+        let from_balance = Machine.balance_of(m, sender)
+        if uint.U256.lt(from_balance, value) {
+            m.halt = .Revert
+            m.reason = "sender cannot afford msg.value"
+            Machine.restore(mut m, move snap)
+            return m.halt
+        }
+        Machine.set_balance(mut m, sender, uint.U256.wrapping_sub(from_balance, value))
+        let have = Machine.balance_of(m, m.this_addr)
+        Machine.set_balance(mut m, m.this_addr, uint.U256.wrapping_add(have, value))
+    }
+    let bound: Vec<Val> = []
+    for i in 0..f.params.len() {
+        let raw = if i < args.len() { args[i] } else { uint.U256.ZERO }
+        let v = if symbolic {
+            Machine.input(mut m, f.params[i].name.clone(), raw)
+        } else {
+            word(raw)
+        }
+        bound.push(v)
+    }
+    let _ = run_function_with(mut m, u, c, f, bound)
+    if !(m.halt is .Ok) { Machine.restore(mut m, move snap) }
+    m.halt
+}
+
+priv fn run_function(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    args: Vec<Val>,
+) -> Flow {
+    run_function_with(mut m, u, c, f, args)
+}
+
+priv fn run_function_with(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    args: Vec<Val>,
+) -> Flow {
+    for i in 0..f.params.len() {
+        let name: str = f.params[i].name
+        if name == "" { continue }
+        let v = if i < args.len() { args[i] } else { zero() }
+        m.locals.insert(name.clone(), v)
+    }
+    for i in 0..f.returns.len() {
+        let name: str = f.returns[i].name
+        if name != "" { m.locals.insert(name.clone(), zero()) }
+    }
+    let saved_func = std.mem.replace(mut m.mod_func, f.name.clone())
+    let saved_idx = std.mem.replace(mut m.mod_idx, 0)
+    let flow = run_modifiers(mut m, u, c, f, 0)
+    m.mod_func = saved_func
+    m.mod_idx = saved_idx
+    flow
+}
+
+priv fn run_modifiers(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    idx: u64,
+) -> Flow {
+    if idx >= f.modifiers.len() { return exec_body(mut m, u, c, f.body) }
+    let name: str = f.modifiers[idx]
+    let found = find_func(c, name)
+    let .Some(mi) = found else { return run_modifiers(mut m, u, c, f, idx + 1) }
+    m.mod_idx = idx
+    exec_body(mut m, u, c, c.funcs[mi].body)
+}
+
+priv fn find_func(c: slithered.ast.Contract, name: str) -> Option<u64> {
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- statements
+
+priv fn exec_body(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    body: Vec<u64>,
+) -> Flow {
+    for i in 0..body.len() {
+        let flow = exec_stmt(mut m, u, c, body[i])
+        if !(flow is .Normal) { return flow }
+    }
+    .Normal
+}
+
+priv fn exec_stmt(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    id: u64,
+) -> Flow {
+    m.covered.insert(id)
+    m.steps += 1
+    if m.steps > m.max_steps {
+        m.halt = .Budget
+        m.reason = "step budget exhausted"
+        return .Stopped
+    }
+    match u.stmts[id] {
+        .VarDecl { ty, name, init, line } => {
+            let v = if init is .Some(e) { eval(mut m, u, c, e) } else { zero() }
+            if !(m.halt is .Ok) { return .Stopped }
+            if name != "" { m.locals.insert(name.clone(), v) }
+            .Normal
+        },
+        .Assign { target, op, value, line } => {
+            let rhs = eval(mut m, u, c, value)
+            if !(m.halt is .Ok) { return .Stopped }
+            let key = place_key(mut m, u, c, target)
+            let next = if op is .Some(binop) {
+                let cur = read_key(m, key)
+                arith(mut m, binop, cur, rhs, line)
+            } else {
+                rhs
+            }
+            if !(m.halt is .Ok) { return .Stopped }
+            write_key(mut m, key, next)
+            .Normal
+        },
+        .Eval { expr, line } => {
+            let _ = eval(mut m, u, c, expr)
+            if m.halt is .Ok { .Normal } else { .Stopped }
+        },
+        .If { cond, then_body, else_body, line } => {
+            let v = eval(mut m, u, c, cond)
+            if !(m.halt is .Ok) { return .Stopped }
+            if Val.is_true(v) {
+                exec_body(mut m, u, c, then_body)
+            } else {
+                exec_body(mut m, u, c, else_body)
+            }
+        },
+        .While { cond, body, line } => {
+            loop () {
+                let v = eval(mut m, u, c, cond)
+                if !(m.halt is .Ok) { break .Stopped }
+                if !Val.is_true(v) { break .Normal }
+                let flow = exec_body(mut m, u, c, body)
+                if flow is .Broke { break .Normal }
+                if flow is .Returned || flow is .Stopped { break flow }
+                m.steps += 1
+                if m.steps > m.max_steps {
+                    m.halt = .Budget
+                    m.reason = "loop did not finish inside the step budget"
+                    break .Stopped
+                }
+                continue()
+            }
+        },
+        .For { init, cond, step, body, line } => {
+            if init is .Some(s) {
+                let f0 = exec_stmt(mut m, u, c, s)
+                if !(f0 is .Normal) { return f0 }
+            }
+            loop () {
+                if cond is .Some(e) {
+                    let v = eval(mut m, u, c, e)
+                    if !(m.halt is .Ok) { break .Stopped }
+                    if !Val.is_true(v) { break .Normal }
+                }
+                let flow = exec_body(mut m, u, c, body)
+                if flow is .Broke { break .Normal }
+                if flow is .Returned || flow is .Stopped { break flow }
+                if step is .Some(s) {
+                    let fs = exec_stmt(mut m, u, c, s)
+                    if !(fs is .Normal) { break fs }
+                }
+                m.steps += 1
+                if m.steps > m.max_steps {
+                    m.halt = .Budget
+                    m.reason = "loop did not finish inside the step budget"
+                    break .Stopped
+                }
+                continue()
+            }
+        },
+        .Block { body, line } => exec_body(mut m, u, c, body),
+        .Unchecked { body, line } => {
+            m.unchecked_depth += 1
+            let flow = exec_body(mut m, u, c, body)
+            m.unchecked_depth -= 1
+            flow
+        },
+        .Return { value, line } => {
+            if value is .Some(e) {
+                let v = eval(mut m, u, c, e)
+                if !(m.halt is .Ok) { return .Stopped }
+                m.ret = v
+            }
+            .Returned
+        },
+        .Emit { name, line } => .Normal,
+        .Revert { line } => {
+            m.halt = .Revert
+            m.reason = "revert at line $line"
+            .Stopped
+        },
+        .Break { line } => .Broke,
+        .Continue { line } => .Continued,
+        .Placeholder { line } => {
+            let holder = m.mod_func.clone()
+            let idx = m.mod_idx
+            let .Some(fi) = find_func(c, holder) else { return .Normal }
+            let saved = m.mod_idx
+            let flow = run_modifiers(mut m, u, c, c.funcs[fi], idx + 1)
+            m.mod_idx = saved
+            flow
+        },
+        .Unsupported { text, line } => {
+            m.notes.push("line $line: `$text` is not modelled")
+            .Normal
+        },
+    }
+}
+
+// ---------------------------------------------------------------- lvalues
+
+/// Flattens an assignable expression into one storage or local key.
+priv fn place_key(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    id: u64,
+) -> str {
+    match u.exprs[id] {
+        .Name { name } => name.clone(),
+        .Member { base, field } => {
+            let s = place_key(mut m, u, c, base)
+            s.push(".")
+            s.push(field)
+            s
+        },
+        .Index { base, key } => {
+            let s = place_key(mut m, u, c, base)
+            let k = eval(mut m, u, c, key)
+            s.push("[")
+            s.push(key_of(k.n))
+            s.push("]")
+            s
+        },
+        _ => "",
+    }
+}
+
+priv fn read_key(m: Machine, key: str) -> Val {
+    if m.locals.lookup(key.clone()) is .Some(v) { return v }
+    m.store.lookup(key.clone()) ?? zero()
+}
+
+priv fn write_key(mut m: Machine, key: str, v: Val) {
+    if m.locals.contains(key.clone()) {
+        m.locals.insert(key.clone(), v)
+        return
+    }
+    m.store.insert(key.clone(), v)
+}
+
+// -------------------------------------------------------------- expressions
+
+priv fn eval(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    id: u64,
+) -> Val {
+    m.steps += 1
+    if m.steps > m.max_steps {
+        m.halt = .Budget
+        m.reason = "step budget exhausted"
+        return zero()
+    }
+    match u.exprs[id] {
+        .Num { text } => word(parse_num(text)),
+        .Text { text } => word(hash_text(text)),
+        .Nothing => zero(),
+        .Name { name } => name_value(mut m, u, c, name),
+        .Member { base, field } => member_value(mut m, u, c, id, base, field),
+        .Index { base, key } => {
+            let k = place_key(mut m, u, c, id)
+            read_key(m, k)
+        },
+        .Unary { op, rhs } => {
+            let v = eval(mut m, u, c, rhs)
+            match op {
+                .Not => truth(!Val.is_true(v)),
+                .Neg => word(uint.U256.wrapping_neg(v.n)),
+                .BitNot => word(uint.U256.bit_not(v.n)),
+                _ => v,
+            }
+        },
+        .Binary { op, lhs, rhs } => binary(mut m, u, c, op, lhs, rhs, id),
+        .Ternary { cond, yes, no } => {
+            let t = eval(mut m, u, c, cond)
+            if Val.is_true(t) { eval(mut m, u, c, yes) } else { eval(mut m, u, c, no) }
+        },
+        .Group { items } => {
+            if items.len() == 0 { return zero() }
+            let last = zero()
+            for i in 0..items.len() {
+                last = eval(mut m, u, c, items[i])
+            }
+            last
+        },
+        .Call { callee, args, opts, opt_vals } => call(mut m, u, c, callee, args, opts, opt_vals),
+    }
+}
+
+priv fn binary(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    op: slithered.ast.Op,
+    lhs: u64,
+    rhs: u64,
+    id: u64,
+) -> Val {
+    if op is .AndAnd {
+        let a = eval(mut m, u, c, lhs)
+        if !Val.is_true(a) { return truth(false) }
+        let b = eval(mut m, u, c, rhs)
+        return truth(Val.is_true(b))
+    }
+    if op is .OrOr {
+        let a = eval(mut m, u, c, lhs)
+        if Val.is_true(a) { return truth(true) }
+        let b = eval(mut m, u, c, rhs)
+        return truth(Val.is_true(b))
+    }
+    let a = eval(mut m, u, c, lhs)
+    let b = eval(mut m, u, c, rhs)
+    if !(m.halt is .Ok) { return zero() }
+    if is_comparison(op) { return compare(mut m, op, a, b, 0) }
+    arith(mut m, op, a, b, 0)
+}
+
+priv fn is_comparison(op: slithered.ast.Op) -> bool {
+    op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+}
+
+/// Evaluates a comparison and records it so the explorer can aim at the other side.
+priv fn compare(mut m: Machine, op: slithered.ast.Op, a: Val, b: Val, line: u64) -> Val {
+    let taken = match op {
+        .Eq => a.n == b.n,
+        .Ne => a.n != b.n,
+        .Lt => uint.U256.lt(a.n, b.n),
+        .Le => uint.U256.le(a.n, b.n),
+        .Gt => uint.U256.gt(a.n, b.n),
+        .Ge => uint.U256.ge(a.n, b.n),
+        _ => false,
+    }
+    if (a.sym is .Some(_) || b.sym is .Some(_)) && m.branches.len() < 4096 {
+        m.branches.push(Branch {
+            op,
+            lhs: a.n,
+            rhs: b.n,
+            lhs_sym: a.sym,
+            rhs_sym: b.sym,
+            taken,
+            line,
+        })
+    }
+    truth(taken)
+}
+
+/// Arithmetic with Solidity 0.8 overflow behaviour.
+priv fn arith(mut m: Machine, op: slithered.ast.Op, a: Val, b: Val, line: u64) -> Val {
+    let guard = m.checked && m.unchecked_depth == 0
+    let sym = Machine.combine(mut m, op, a, b)
+    match op {
+        .Add => {
+            let r = uint.U256.overflowing_add(a.n, b.n)
+            if guard && r.1 { return panic_with(mut m, "arithmetic overflow in an addition", line) }
+            Val { n: r.0, sym }
+        },
+        .Sub => {
+            let r = uint.U256.overflowing_sub(a.n, b.n)
+            if guard && r.1 { return panic_with(mut m, "arithmetic underflow in a subtraction", line) }
+            Val { n: r.0, sym }
+        },
+        .Mul => {
+            let r = uint.U256.overflowing_mul(a.n, b.n)
+            if guard && r.1 { return panic_with(mut m, "arithmetic overflow in a multiplication", line) }
+            Val { n: r.0, sym }
+        },
+        .Div => {
+            if uint.U256.is_zero(b.n) { return panic_with(mut m, "division by zero", line) }
+            word(uint.U256.div(a.n, b.n) ?? uint.U256.ZERO)
+        },
+        .Mod => {
+            if uint.U256.is_zero(b.n) { return panic_with(mut m, "modulo by zero", line) }
+            word(uint.U256.rem(a.n, b.n) ?? uint.U256.ZERO)
+        },
+        .Pow => {
+            let e = uint.U256.to_u64_saturating(b.n)
+            let capped = std.num.min(e, 256)
+            word(uint.U256.wrapping_pow(a.n, capped))
+        },
+        .BitAnd => word(uint.U256.bit_and(a.n, b.n)),
+        .BitOr => word(uint.U256.bit_or(a.n, b.n)),
+        .BitXor => word(uint.U256.bit_xor(a.n, b.n)),
+        .Shl => word(uint.U256.wrapping_shl(a.n, uint.U256.to_u64_saturating(b.n))),
+        .Shr => word(uint.U256.wrapping_shr(a.n, uint.U256.to_u64_saturating(b.n))),
+        _ => zero(),
+    }
+}
+
+priv fn panic_with(mut m: Machine, why: str, line: u64) -> Val {
+    m.halt = .Panic
+    m.reason = why.clone()
+    zero()
+}
+
+priv fn name_value(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    name: str,
+) -> Val {
+    match name {
+        "true" => truth(true),
+        "false" => truth(false),
+        "now" => word(m.timestamp),
+        "this" => word(m.this_addr),
+        _ => read_key(m, name),
+    }
+}
+
+priv fn member_value(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    id: u64,
+    base: u64,
+    field: str,
+) -> Val {
+    let base_text = slithered.ast.Unit.text_of(u, base)
+    if base_text == "msg" {
+        match field {
+            "sender" => return word(m.sender),
+            "value" => return word(m.value),
+            "data" => return zero(),
+            _ => return zero(),
+        }
+    }
+    if base_text == "block" {
+        match field {
+            "timestamp" => return word(m.timestamp),
+            "number" => return word(m.number),
+            "difficulty" | "prevrandao" => return word(uint.U256.from_u64(7)),
+            "chainid" => return small(1),
+            "coinbase" => return word(addr(2)),
+            _ => return zero(),
+        }
+    }
+    if base_text == "tx" {
+        match field {
+            "origin" => return word(m.origin),
+            "gasprice" => return small(1),
+            _ => return zero(),
+        }
+    }
+    if field == "balance" {
+        let who = eval(mut m, u, c, base)
+        return word(Machine.balance_of(m, who.n))
+    }
+    if field == "length" {
+        let k = place_key(mut m, u, c, base)
+        k.push(".length")
+        return read_key(m, k)
+    }
+    let key = place_key(mut m, u, c, id)
+    read_key(m, key)
+}
+
+// ---------------------------------------------------------------- calls
+
+priv fn call(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    callee: u64,
+    args: Vec<u64>,
+    opts: Vec<str>,
+    opt_vals: Vec<u64>,
+) -> Val {
+    let name = slithered.ast.Unit.callee_name(u, callee)
+    let base_text = slithered.ast.Unit.callee_base(u, callee)
+    let vals: Vec<Val> = []
+    for i in 0..args.len() {
+        vals.push(eval(mut m, u, c, args[i]))
+        if !(m.halt is .Ok) { return zero() }
+    }
+    match name {
+        "require" => {
+            if vals.len() > 0 && !Val.is_true(vals[0]) {
+                m.halt = .Revert
+                m.reason = "require failed"
+            }
+            return zero()
+        },
+        "assert" => {
+            if vals.len() > 0 && !Val.is_true(vals[0]) {
+                m.halt = .Panic
+                m.reason = "assertion failed"
+            }
+            return zero()
+        },
+        "revert" => {
+            m.halt = .Revert
+            m.reason = "revert()"
+            return zero()
+        },
+        "selfdestruct" | "suicide" => {
+            m.halt = .Ok
+            m.notes.push("contract destroyed")
+            return zero()
+        },
+        "keccak256" | "sha256" | "ripemd160" | "sha3" => return word(hash_vals(vals)),
+        "addmod" | "mulmod" => {
+            if vals.len() < 3 { return zero() }
+            // a16z/halmos#595: a zero modulus must not crash. Solidity 0.8 reverts with
+            // Panic(0x12), the same as `%` by zero.
+            if uint.U256.is_zero(vals[2].n) {
+                return panic_with(mut m, "modulo by zero in ${name}", 0)
+            }
+            let wide = if name == "addmod" {
+                uint.U512.wrapping_add(uint.U512.from_u256(vals[0].n), uint.U512.from_u256(vals[1].n))
+            } else {
+                uint.U256.mul_wide(vals[0].n, vals[1].n)
+            }
+            let reduced = uint.U512.rem(wide, uint.U512.from_u256(vals[2].n)) ?? uint.U512.from_u256(uint.U256.ZERO)
+            return word(uint.U512.to_u256_wrapping(reduced))
+        },
+        "ecrecover" => return word(addr(1)),
+        "blockhash" => return word(uint.U256.from_u64(0xb10c)),
+        "gasleft" => return small(1_000_000),
+        _ => (),
+    }
+    if is_cast(name) { return cast(name, vals) }
+    if base_text == "abi" { return word(hash_vals(vals)) }
+    // A value transfer or raw call leaving the contract.
+    if slithered.flow.is_lowlevel(name) && base_text != "" {
+        let attached = option_value(mut m, u, c, opts, opt_vals)
+        let to = receiver_address(mut m, u, c, callee, base_text)
+        return external_send(mut m, u, c, name, to, vals, attached)
+    }
+    // A call to another function of this contract.
+    let found = find_func(c, name)
+    if found is .Some(fi) && base_text == "" {
+        if m.depth > 16 {
+            m.halt = .Budget
+            m.reason = "call depth limit"
+            return zero()
+        }
+        m.depth += 1
+        let saved = std.mem.take(mut m.locals)
+        let flow = run_function(mut m, u, c, c.funcs[fi], vals)
+        let result = m.ret
+        m.locals = saved
+        m.depth -= 1
+        if flow is .Stopped { return zero() }
+        return result
+    }
+    if base_text != "" {
+        m.ext_calls += 1
+        m.notes.push("unmodelled external call to `$base_text.$name`")
+        return truth(true)
+    }
+    zero()
+}
+
+priv fn external_send(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    name: str,
+    target: uint.U256,
+    vals: Vec<Val>,
+    attached: uint.U256,
+) -> Val {
+    m.ext_calls += 1
+    let amount = if name == "transfer" || name == "send" {
+        if vals.len() > 0 { vals[0].n } else { uint.U256.ZERO }
+    } else {
+        attached
+    }
+    if uint.U256.is_zero(amount) { return truth(true) }
+    let have = Machine.balance_of(m, m.this_addr)
+    if uint.U256.lt(have, amount) {
+        if name == "transfer" {
+            m.halt = .Revert
+            m.reason = "transfer failed: balance too low"
+            return zero()
+        }
+        return truth(false)
+    }
+    Machine.set_balance(mut m, m.this_addr, uint.U256.wrapping_sub(have, amount))
+    let theirs = Machine.balance_of(m, target)
+    Machine.set_balance(mut m, target, uint.U256.wrapping_add(theirs, amount))
+    truth(true)
+}
+
+/// The ether attached with `call{value: x}`, if any.
+priv fn option_value(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    opts: Vec<str>,
+    opt_vals: Vec<u64>,
+) -> uint.U256 {
+    for i in 0..opts.len() {
+        let k: str = opts[i]
+        if k == "value" && i < opt_vals.len() {
+            return eval(mut m, u, c, opt_vals[i]).n
+        }
+    }
+    uint.U256.ZERO
+}
+
+/// The address a member call is aimed at, by evaluating its receiver.
+priv fn receiver_address(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    callee: u64,
+    text: str,
+) -> uint.U256 {
+    if u.exprs[callee] is .Member { base, field } {
+        return eval(mut m, u, c, base).n
+    }
+    if text == "msg.sender" { return m.sender }
+    if text == "this" { return m.this_addr }
+    read_key(m, text).n
+}
+
+const CASTS: [str; 12] = [
+    "address", "payable", "uint", "uint256", "uint128", "uint64", "uint32", "uint8",
+    "int", "int256", "bytes32", "bool",
+]
+
+priv fn is_cast(name: str) -> bool {
+    for i in 0..CASTS.len() {
+        let w: str = CASTS[i]
+        if name == w { return true }
+    }
+    false
+}
+
+priv fn cast(name: str, vals: Vec<Val>) -> Val {
+    if vals.len() == 0 { return zero() }
+    let v = vals[0]
+    match name {
+        "uint8" => word(uint.U256.bit_and(v.n, uint.U256.from_u64(255))),
+        "uint32" => word(uint.U256.bit_and(v.n, uint.U256.from_u64(4_294_967_295))),
+        "uint64" => word(uint.U256.from_u64(uint.U256.to_u64_wrapping(v.n))),
+        "bool" => truth(Val.is_true(v)),
+        _ => v,
+    }
+}
+
+/// Reads a Solidity integer literal, decimal or hex.
+pub fn parse_literal(text: str) -> uint.U256 { parse_num(text) }
+
+priv fn parse_num(text: str) -> uint.U256 {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        return uint.U256.parse_hex(text[2..]) ?? uint.U256.ZERO
+    }
+    let clean = text.replace("_", "")
+    uint.U256.parse_dec(clean) ?? uint.U256.ZERO
+}
+
+priv fn hash_text(text: str) -> uint.U256 {
+    let h = uint.U256.from_u64(1_469_598_103_934_665_603)
+    for i in 0..text.len() {
+        h = uint.U256.wrapping_mul_u64(uint.U256.wrapping_add(h, uint.U256.from_u64(text.byte(i).to_u64())), 1_099_511_628_211)
+    }
+    h
+}
+
+priv fn hash_vals(vals: Vec<Val>) -> uint.U256 {
+    let h = uint.U256.from_u64(14_695_981_039_346_656_037)
+    for i in 0..vals.len() {
+        h = uint.U256.wrapping_mul_u64(uint.U256.wrapping_add(h, vals[i].n), 1_099_511_628_211)
+    }
+    h
+}
+
+/// Calls a function by name; fails when the contract has no such function.
+pub fn call_named(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    name: str,
+    args: Vec<uint.U256>,
+    sender: uint.U256,
+    value: uint.U256,
+    symbolic: bool,
+) -> Halt fails { NotFound } {
+    let .Some(fi) = find_func(c, name) else { fail NotFound {} }
+    invoke(mut m, u, c, c.funcs[fi], args, sender, value, symbolic)
+}
+
+/// Adds notes a run produced to a report, skipping ones already there.
+pub fn merge_notes(mut into: Vec<str>, from: Vec<str>) {
+    for i in 0..from.len() {
+        let note: str = from[i]
+        let seen = false
+        for k in 0..into.len() {
+            let have: str = into[k]
+            if have == note { seen = true }
+        }
+        if !seen && into.len() < 32 { into.push(note.clone()) }
+    }
+}
+
+/// Reads a storage slot by its flattened key, e.g. `balances[1]`.
+priv fn slot(m: Machine, key: str) -> uint.U256 {
+    (m.store.lookup(key) ?? zero()).n
+}

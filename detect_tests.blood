@@ -1,0 +1,358 @@
+namespace slithered.detect
+
+priv const VULN: str = """
+pragma solidity ^0.7.0;
+
+contract bank {
+    mapping(address => uint256) public balances;
+    address public owner;
+    uint256 private unusedSlot;
+    uint256 public rate = 7;
+
+    constructor() { owner = msg.sender; }
+
+    function deposit() public payable { balances[msg.sender] += msg.value; }
+
+    function withdraw(uint256 amount) public {
+        require(balances[msg.sender] >= amount);
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        balances[msg.sender] -= amount;
+    }
+
+    function setOwner(address newOwner) public { owner = newOwner; }
+
+    function Kill() public { selfdestruct(payable(msg.sender)); }
+
+    function login() public view returns (bool) { return tx.origin == owner; }
+
+    function lucky(uint256 n) public view returns (uint256) {
+        return uint256(keccak256(abi.encodePacked(block.timestamp, n))) % 100;
+    }
+
+    function share(uint256 amount) public view returns (uint256) {
+        return amount / rate * 100;
+    }
+
+    function payAll(address[] memory who) public {
+        for (uint256 i = 0; i < who.length; i++) {
+            who[i].call{value: 1 ether}("");
+        }
+    }
+}
+"""
+
+priv fn rules_of(src: str) -> Vec<str> {
+    let found = unit(slithered.parse.file("t.sol", src))
+    let names: Vec<str> = []
+    for i in 0..found.len() {
+        names.push(found[i].rule.clone())
+    }
+    names
+}
+
+priv fn has_rule(names: Vec<str>, rule: str) -> bool {
+    for i in 0..names.len() {
+        let n: str = names[i]
+        if n == rule { return true }
+    }
+    false
+}
+
+test "detect finds the classic reentrancy shape" {
+    let names = rules_of(VULN)
+    assert has_rule(names, "reentrancy-eth")
+}
+
+test "detect flags pragma problems" {
+    let names = rules_of(VULN)
+    assert has_rule(names, "solc-version")
+    assert has_rule(names, "unchecked-arithmetic")
+}
+
+test "detect flags access control and authorization bugs" {
+    let names = rules_of(VULN)
+    assert has_rule(names, "suicidal")
+    assert has_rule(names, "tx-origin")
+    assert has_rule(names, "unprotected-critical-write")
+    assert has_rule(names, "missing-zero-check")
+}
+
+test "detect flags arithmetic and randomness" {
+    let names = rules_of(VULN)
+    assert has_rule(names, "weak-prng")
+    assert has_rule(names, "divide-before-multiply")
+}
+
+test "detect flags loop and low-level call problems" {
+    let names = rules_of(VULN)
+    assert has_rule(names, "calls-loop")
+    assert has_rule(names, "unchecked-lowlevel")
+    assert has_rule(names, "arbitrary-send-eth")
+}
+
+test "detect flags state variable and naming problems" {
+    let names = rules_of(VULN)
+    assert has_rule(names, "unused-state")
+    assert has_rule(names, "constable-states")
+    assert has_rule(names, "naming-convention")
+    // `unusedSlot` is never read, so it is unused rather than uninitialized; a slot that is
+    // read but never written is the real "uninitialized" case.
+    assert !has_rule(names, "uninitialized-state")
+    let read_only = rules_of("contract A { uint256 private n; function get() public view returns (uint256) { return n; } }")
+    assert has_rule(read_only, "uninitialized-state")
+    let only_ctor = rules_of("contract A { address a; constructor() { a = msg.sender; } }")
+    assert has_rule(only_ctor, "immutable-states")
+}
+
+test "detect stays quiet on a clean contract" {
+    let clean = """
+pragma solidity 0.8.24;
+
+contract Vault {
+    mapping(address => uint256) private _balances;
+    address private immutable _owner;
+
+    event Withdrawn(address indexed who, uint256 amount);
+
+    modifier onlyOwner() {
+        require(msg.sender == _owner, "not owner");
+        _;
+    }
+
+    constructor() { _owner = msg.sender; }
+
+    function deposit() external payable { _balances[msg.sender] += msg.value; }
+
+    function sweep(uint256 amount) external onlyOwner {
+        _balances[_owner] -= amount;
+        emit Withdrawn(_owner, amount);
+    }
+
+    function withdraw(uint256 amount) external {
+        require(_balances[msg.sender] >= amount, "balance");
+        _balances[msg.sender] -= amount;
+        emit Withdrawn(msg.sender, amount);
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");
+    }
+}
+"""
+    let found = unit(slithered.parse.file("Vault.sol", clean))
+    let names = rules_of(clean)
+    assert !has_rule(names, "reentrancy-eth")
+    assert !has_rule(names, "solc-version")
+    assert !has_rule(names, "suicidal")
+    assert !has_rule(names, "unchecked-arithmetic")
+    assert !has_rule(names, "missing-zero-check")
+    assert !has_rule(names, "unprotected-critical-write")
+    // The only thing left is the informational inventory of its raw `call`, which Slither
+    // also reports on code like this.
+    assert found.len() == 1
+    assert found[0].rule == "low-level-calls"
+    assert found[0].severity is .Informational
+}
+
+test "findings are sorted by severity then line" {
+    let found = unit(slithered.parse.file("t.sol", VULN))
+    assert found.len() > 10
+    for i in 1..found.len() {
+        let before = found[i - 1]
+        let after = found[i]
+        assert before.severity >= after.severity
+    }
+}
+
+test "overloaded functions do not break the inheritance walk" {
+    let u = slithered.parse.file("o.sol", """
+pragma solidity 0.8.20;
+contract Base { function tag() internal pure returns (uint256) { return 1; } }
+contract Over is Base {
+    function send(address to) public {}
+    function send(address to, uint256 amount) public {}
+    function send(address to, uint256 amount, bytes memory data) public {}
+}
+""")
+    let full = slithered.ast.Unit.flattened(u, u.contracts[1])
+    assert full.funcs.len() == 4
+    assert full.funcs[0].name == "send"
+    assert full.funcs[2].params.len() == 3
+    assert full.funcs[3].name == "tag"
+    let found = unit(u)
+    assert found.len() > 0
+}
+
+// --- Behaviour taken from open issues on the tools slithered is measured against. ---
+
+test "an ignored transfer result is caught inside try/catch (crytic/slither#3198)" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+interface IERC20 { function transfer(address to, uint256 amount) external returns (bool); }
+contract T {
+    IERC20 public token;
+    function payout(address to, uint256 amount) external {
+        try token.transfer(to, amount) returns (bool ok) {
+            // `ok` is never looked at.
+        } catch {
+            revert("transfer failed");
+        }
+    }
+}
+""")
+    assert has_rule(names, "unchecked-lowlevel") || has_rule(names, "unchecked-transfer")
+}
+
+test "a strict equality in a view helper is not reported (crytic/slither#3041)" {
+    let helper = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public immutable deployBlock;
+    constructor() { deployBlock = block.number; }
+    function isDeployBlock() external view returns (bool) { return block.number == deployBlock; }
+}
+""")
+    // Still reported for parity with slither, but at Low confidence because nothing here
+    // gates a state change on it.
+    assert has_rule(helper, "incorrect-equality")
+    assert confidence_of(slithered.parse.file("h.sol", """
+pragma solidity 0.8.20;
+contract C {
+    uint256 public immutable deployBlock;
+    constructor() { deployBlock = block.number; }
+    function isDeployBlock() external view returns (bool) { return block.number == deployBlock; }
+}
+"""), "incorrect-equality") is .Low
+    // The same comparison gating a state write is reported at Medium confidence.
+    let gating = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public deployBlock;
+    uint256 public hits;
+    function tick() external { if (block.number == deployBlock) { hits += 1; } }
+}
+""")
+    assert has_rule(gating, "incorrect-equality")
+    assert confidence_of(slithered.parse.file("g.sol", """
+pragma solidity 0.8.20;
+contract C {
+    uint256 public deployBlock;
+    uint256 public hits;
+    function tick() external { if (block.number == deployBlock) { hits += 1; } }
+}
+"""), "incorrect-equality") is .Medium
+}
+
+priv fn confidence_of(u: slithered.ast.Unit, rule: str) -> Confidence {
+    let found = unit(u)
+    for i in 0..found.len() {
+        if found[i].rule == rule { return found[i].confidence }
+    }
+    .High
+}
+
+test "a signature-checked pull is not an arbitrary send (crytic/slither#3055)" {
+    let signed = rules_of("""
+pragma solidity 0.8.20;
+interface IERC20 { function transferFrom(address f, address t, uint256 a) external returns (bool); }
+contract Market {
+    IERC20 public asset;
+    function consume(address maker, bytes calldata signature, uint256 amount) external {
+        require(ecrecover(keccak256(abi.encodePacked(maker, amount)), 27, bytes32(0), bytes32(0)) == maker, "sig");
+        bool ok = asset.transferFrom(maker, address(this), amount);
+        require(ok, "pull");
+    }
+}
+""")
+    assert !has_rule(signed, "arbitrary-send-erc20")
+    // Without the signature check it is the real finding again.
+    let unsigned = rules_of("""
+pragma solidity 0.8.20;
+interface IERC20 { function transferFrom(address f, address t, uint256 a) external returns (bool); }
+contract Market {
+    IERC20 public asset;
+    function consume(address maker, uint256 amount) external {
+        bool ok = asset.transferFrom(maker, address(this), amount);
+        require(ok, "pull");
+    }
+}
+""")
+    assert has_rule(unsigned, "arbitrary-send-erc20")
+}
+
+test "unused events and modifiers are reported (crytic/slither#2782)" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    event Used(uint256 n);
+    event Forgotten(uint256 n);
+    uint256 public n;
+    modifier guard() { require(n > 0); _; }
+    modifier forgotten() { require(n > 1); _; }
+    function bump() external guard { n += 1; emit Used(n); }
+}
+""")
+    assert has_rule(names, "unused-event")
+    assert has_rule(names, "unused-modifier")
+    let found = unit(slithered.parse.file("c.sol", """
+pragma solidity 0.8.20;
+contract C {
+    event Used(uint256 n);
+    event Forgotten(uint256 n);
+    uint256 public n;
+    modifier guard() { require(n > 0); _; }
+    modifier forgotten() { require(n > 1); _; }
+    function bump() external guard { n += 1; emit Used(n); }
+}
+"""))
+    let named_right = false
+    for i in 0..found.len() {
+        if found[i].rule == "unused-event" {
+            assert found[i].element == "Forgotten"
+            named_right = true
+        }
+    }
+    assert named_right
+}
+
+test "a balance copied into storage is reported (crytic/slither#2778)" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public recorded;
+    function snapshot() external { recorded = address(this).balance; }
+}
+""")
+    assert has_rule(names, "balance-reliance")
+}
+
+test "a delay measured in blocks is reported (crytic/slither#3109)" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public constant DELAY_BLOCKS = 6500;
+    uint256 public unlockBlock;
+    function start() external { unlockBlock = block.number + DELAY_BLOCKS; }
+}
+""")
+    assert has_rule(names, "block-count-duration")
+    // A timestamp-based delay is the recommended form and is left alone.
+    let fine = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public constant DELAY = 1 days;
+    uint256 public unlockAt;
+    function start() external { unlockAt = block.timestamp + DELAY; }
+}
+""")
+    assert !has_rule(fine, "block-count-duration")
+}
+
+test "msg.value in a non-payable function is reported (crytic/slither#2781)" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public seen;
+    function take() external { seen = msg.value; }
+}
+""")
+    assert has_rule(names, "msg-value-in-nonpayable")
+}

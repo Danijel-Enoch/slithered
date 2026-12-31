@@ -1,0 +1,356 @@
+namespace slithered.flow
+
+/// One call site found in a function body.
+pub struct Call {
+    pub name: str
+    pub base: str
+    pub line: u64
+    pub with_value: bool
+    pub args: Vec<u64>
+    pub callee: u64
+    pub in_loop: bool
+    pub order: u64
+    pub result_used: bool
+}
+
+/// One write to a variable or storage slot.
+pub struct Write {
+    pub name: str
+    pub target: str
+    pub value: str
+    pub line: u64
+    pub in_loop: bool
+    pub order: u64
+}
+
+/// Everything the detectors need about one function body.
+pub struct Flow {
+    pub calls: Vec<Call>
+    pub writes: Vec<Write>
+    pub reads: Vec<str>
+    pub read_orders: Vec<u64>
+    pub locals: Vec<str>
+    pub local_types: Vec<str>
+    pub checks: Vec<u64>
+    pub asserts: Vec<u64>
+    pub emits: u64
+    pub emit_names: Vec<str>
+    pub emit_orders: Vec<u64>
+    pub emit_lines: Vec<u64>
+    pub loop_lines: Vec<u64>
+    pub assembly_lines: Vec<u64>
+    pub expr_ids: Vec<u64>
+    pub expr_lines: Vec<u64>
+    pub decl_names: Vec<str>
+    pub decl_inits: Vec<u64>
+    pub decl_lines: Vec<u64>
+    pub returns: u64
+    priv order: u64
+}
+
+/// Member names that are value transfers or raw calls.
+const LOWLEVEL: [str; 5] = ["call", "delegatecall", "staticcall", "send", "transfer"]
+
+/// Expression roots that are language built-ins, not contracts.
+const BUILTIN_BASES: [str; 7] = ["msg", "block", "tx", "abi", "super", "type", "this"]
+
+pub fn is_lowlevel(name: str) -> bool {
+    for i in 0..LOWLEVEL.len() {
+        let w: str = LOWLEVEL[i]
+        if name == w { return true }
+    }
+    false
+}
+
+priv fn is_builtin_base(base: str) -> bool {
+    for i in 0..BUILTIN_BASES.len() {
+        let w: str = BUILTIN_BASES[i]
+        if base == w { return true }
+    }
+    false
+}
+
+/// A call that leaves the contract: a raw call, a transfer, or a method on another address.
+pub fn Call.is_external(c: Call) -> bool {
+    if is_lowlevel(c.name) { return true }
+    if c.base == "" { return false }
+    let root = root_of_text(c.base)
+    !is_builtin_base(root)
+}
+
+/// `transfer` and `send` forward only 2300 gas, so a re-entrant callee can do almost nothing.
+pub fn Call.gas_capped(c: Call) -> bool { c.name == "transfer" || c.name == "send" }
+
+/// A call that moves ether out.
+pub fn Call.sends_value(c: Call) -> bool {
+    c.with_value || c.name == "transfer" || c.name == "send"
+}
+
+priv fn root_of_text(s: str) -> str {
+    let cut = s.find(".") ?? s.len()
+    let stop = s.find("[") ?? cut
+    let end = std.num.min(cut, stop)
+    s[0..end].clone()
+}
+
+/// Collects the flow facts of one function body.
+pub fn Flow.of(u: slithered.ast.Unit, f: slithered.ast.Func) -> Flow {
+    let fl = Flow {
+        calls: [],
+        writes: [],
+        reads: [],
+        read_orders: [],
+        locals: [],
+        local_types: [],
+        checks: [],
+        asserts: [],
+        emits: 0,
+        emit_names: [],
+        emit_orders: [],
+        emit_lines: [],
+        loop_lines: [],
+        assembly_lines: [],
+        expr_ids: [],
+        expr_lines: [],
+        decl_names: [],
+        decl_inits: [],
+        decl_lines: [],
+        returns: 0,
+        order: 0,
+    }
+    for i in 0..f.params.len() {
+        fl.locals.push(f.params[i].name.clone())
+        fl.local_types.push(f.params[i].ty.clone())
+    }
+    walk_body(u, f.body, mut fl, false)
+    fl
+}
+
+priv fn walk_body(u: slithered.ast.Unit, body: Vec<u64>, mut fl: Flow, in_loop: bool) {
+    for i in 0..body.len() {
+        walk_stmt(u, body[i], mut fl, in_loop)
+    }
+}
+
+priv fn walk_stmt(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool) {
+    fl.order += 1
+    match u.stmts[id] {
+        .VarDecl { ty, name, init, line } => {
+            fl.locals.push(name.clone())
+            fl.local_types.push(ty.clone())
+            if init is .Some(e) {
+                fl.decl_names.push(name.clone())
+                fl.decl_inits.push(e)
+                fl.decl_lines.push(line)
+                walk_expr(u, e, mut fl, in_loop, true, line)
+            }
+        },
+        .Assign { target, op, value, line } => {
+            walk_expr(u, value, mut fl, in_loop, true, line)
+            if op is .Some(_) { walk_expr(u, target, mut fl, in_loop, true, line) }
+            let text = slithered.ast.Unit.text_of(u, target)
+            fl.order += 1
+            fl.writes.push(Write {
+                name: root_of_text(text),
+                target: text,
+                value: slithered.ast.Unit.text_of(u, value),
+                line,
+                in_loop,
+                order: fl.order,
+            })
+            walk_index_keys(u, target, mut fl, in_loop, line)
+        },
+        .Eval { expr, line } => walk_expr(u, expr, mut fl, in_loop, false, line),
+        .If { cond, then_body, else_body, line } => {
+            walk_expr(u, cond, mut fl, in_loop, true, line)
+            walk_body(u, then_body, mut fl, in_loop)
+            walk_body(u, else_body, mut fl, in_loop)
+        },
+        .While { cond, body, line } => {
+            fl.loop_lines.push(line)
+            walk_expr(u, cond, mut fl, true, true, line)
+            walk_body(u, body, mut fl, true)
+        },
+        .For { init, cond, step, body, line } => {
+            fl.loop_lines.push(line)
+            if init is .Some(s) { walk_stmt(u, s, mut fl, in_loop) }
+            if cond is .Some(e) { walk_expr(u, e, mut fl, true, true, line) }
+            if step is .Some(s) { walk_stmt(u, s, mut fl, true) }
+            walk_body(u, body, mut fl, true)
+        },
+        .Block { body, line } => walk_body(u, body, mut fl, in_loop),
+        .Unchecked { body, line } => walk_body(u, body, mut fl, in_loop),
+        .Return { value, line } => {
+            fl.returns += 1
+            if value is .Some(e) { walk_expr(u, e, mut fl, in_loop, true, line) }
+        },
+        .Emit { name, line } => {
+            fl.emits += 1
+            fl.emit_names.push(name.clone())
+            fl.emit_orders.push(fl.order)
+            fl.emit_lines.push(line)
+        },
+        .Revert { line } => (),
+        .Break { line } => (),
+        .Continue { line } => (),
+        .Placeholder { line } => (),
+        .Unsupported { text, line } => {
+            if text == "assembly" { fl.assembly_lines.push(line) }
+        },
+    }
+}
+
+/// Index keys are reads even when the indexed slot is written.
+priv fn walk_index_keys(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool, line: u64) {
+    match u.exprs[id] {
+        .Index { base, key } => {
+            walk_expr(u, key, mut fl, in_loop, true, line)
+            walk_index_keys(u, base, mut fl, in_loop, line)
+        },
+        .Member { base, field } => walk_index_keys(u, base, mut fl, in_loop, line),
+        _ => (),
+    }
+}
+
+priv fn note_read(mut fl: Flow, move name: str) {
+    fl.reads.push(move name)
+    fl.read_orders.push(fl.order)
+}
+
+priv fn walk_expr(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool, used: bool, line: u64) {
+    fl.expr_ids.push(id)
+    fl.expr_lines.push(line)
+    match u.exprs[id] {
+        .Num { text } => (),
+        .Text { text } => (),
+        .Nothing => (),
+        .Name { name } => note_read(mut fl, name.clone()),
+        .Member { base, field } => {
+            note_read(mut fl, slithered.ast.Unit.text_of(u, id))
+            walk_expr(u, base, mut fl, in_loop, true, line)
+        },
+        .Index { base, key } => {
+            note_read(mut fl, slithered.ast.Unit.text_of(u, id))
+            walk_expr(u, base, mut fl, in_loop, true, line)
+            walk_expr(u, key, mut fl, in_loop, true, line)
+        },
+        .Unary { op, rhs } => walk_expr(u, rhs, mut fl, in_loop, true, line),
+        .Binary { op, lhs, rhs } => {
+            walk_expr(u, lhs, mut fl, in_loop, true, line)
+            walk_expr(u, rhs, mut fl, in_loop, true, line)
+        },
+        .Ternary { cond, yes, no } => {
+            walk_expr(u, cond, mut fl, in_loop, true, line)
+            walk_expr(u, yes, mut fl, in_loop, true, line)
+            walk_expr(u, no, mut fl, in_loop, true, line)
+        },
+        .Group { items } => {
+            for i in 0..items.len() {
+                walk_expr(u, items[i], mut fl, in_loop, true, line)
+            }
+        },
+        .Call { callee, args, opts, opt_vals } => {
+            let name = slithered.ast.Unit.callee_name(u, callee)
+            let base = slithered.ast.Unit.callee_base(u, callee)
+            let with_value = opts_have(opts, "value")
+            fl.order += 1
+            let order = fl.order
+            if name == "require" && args.len() > 0 {
+                fl.checks.push(args[0])
+            }
+            if name == "assert" && args.len() > 0 {
+                fl.asserts.push(args[0])
+            }
+            let arg_ids: Vec<u64> = []
+            for i in 0..args.len() {
+                arg_ids.push(args[i])
+                walk_expr(u, args[i], mut fl, in_loop, true, line)
+            }
+            // `call{value: balances[msg.sender]}` reads state just as much as an argument does.
+            for i in 0..opt_vals.len() {
+                walk_expr(u, opt_vals[i], mut fl, in_loop, true, line)
+            }
+            if u.exprs[callee] is .Member { base: b, field } {
+                walk_expr(u, b, mut fl, in_loop, true, line)
+            }
+            fl.calls.push(Call {
+                name,
+                base,
+                line,
+                with_value,
+                args: arg_ids,
+                callee,
+                in_loop,
+                order,
+                result_used: used,
+            })
+        },
+    }
+}
+
+priv fn opts_have(opts: Vec<str>, key: str) -> bool {
+    for i in 0..opts.len() {
+        let k: str = opts[i]
+        if k == key { return true }
+    }
+    false
+}
+
+/// The declared type of a parameter or local, if the flow saw its declaration.
+pub fn Flow.type_of(fl: Flow, name: str) -> str {
+    for i in 0..fl.locals.len() {
+        if fl.locals[i] == name && i < fl.local_types.len() { return fl.local_types[i].clone() }
+    }
+    ""
+}
+
+/// True when the flow writes to `name`.
+pub fn Flow.writes_to(fl: Flow, name: str) -> bool {
+    for i in 0..fl.writes.len() {
+        if fl.writes[i].name == name { return true }
+    }
+    false
+}
+
+/// True when the flow reads `name` anywhere.
+pub fn Flow.reads_name(fl: Flow, name: str) -> bool {
+    for i in 0..fl.reads.len() {
+        let r: str = fl.reads[i]
+        if r == name { return true }
+        if r.starts_with(name) && r.len() > name.len() {
+            let c: u8 = r.byte(name.len())
+            if c == '.' || c == '[' { return true }
+        }
+    }
+    false
+}
+
+/// True when the flow reads `name` before step `order`.
+pub fn Flow.reads_before(fl: Flow, name: str, order: u64) -> bool {
+    for i in 0..fl.reads.len() {
+        if fl.read_orders[i] > order { continue }
+        let r: str = fl.reads[i]
+        if r == name { return true }
+        if r.starts_with(name) && r.len() > name.len() {
+            let c: u8 = r.byte(name.len())
+            if c == '.' || c == '[' { return true }
+        }
+    }
+    false
+}
+
+/// True when the flow calls `name`.
+pub fn Flow.calls_name(fl: Flow, name: str) -> bool {
+    for i in 0..fl.calls.len() {
+        if fl.calls[i].name == name { return true }
+    }
+    false
+}
+
+/// The first external call, in walk order.
+pub fn Flow.first_external(fl: Flow) -> Option<view Call> from { fl } {
+    for i in 0..fl.calls.len() {
+        if Call.is_external(fl.calls[i]) { return fl.calls.get_view(i) }
+    }
+    .None
+}

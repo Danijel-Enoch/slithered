@@ -1,0 +1,202 @@
+namespace slithered.interp
+
+priv const VAULT: str = """
+pragma solidity 0.8.24;
+
+contract Vault {
+    mapping(address => uint256) public balances;
+    uint256 public total;
+    address public owner;
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "not owner");
+        _;
+    }
+
+    constructor() { owner = msg.sender; }
+
+    function deposit() public payable {
+        balances[msg.sender] += msg.value;
+        total += msg.value;
+    }
+
+    function withdraw(uint256 amount) public {
+        require(balances[msg.sender] >= amount, "balance");
+        balances[msg.sender] -= amount;
+        total -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+
+    function setOwner(address who) public onlyOwner { owner = who; }
+
+    function half(uint256 x) public pure returns (uint256) { return x / 2; }
+
+    function sum(uint256 n) public pure returns (uint256) {
+        uint256 acc = 0;
+        for (uint256 i = 1; i <= n; i++) {
+            acc += i;
+        }
+        return acc;
+    }
+}
+"""
+
+priv fn ready() -> (slithered.ast.Unit, Machine) {
+    let u = slithered.parse.file("Vault.sol", VAULT)
+    let m = Machine.new(true)
+    // Senders must be able to afford the ether they attach (crytic/echidna#1556).
+    Machine.set_balance(mut m, addr(1), uint.U256.from_u64(1000))
+    Machine.set_balance(mut m, addr(7), uint.U256.from_u64(1000))
+    Machine.set_balance(mut m, addr(9), uint.U256.from_u64(1000))
+    let _ = deploy(mut m, u, u.contracts[0], addr(1))
+    (u, m)
+}
+
+test "deploy runs the constructor" {
+    let pair = ready()
+    assert slot(pair.1, "owner") == addr(1)
+}
+
+test "deposit and withdraw move balances" {
+    let pair = ready()
+    let u = pair.0
+    let m = pair.1
+    let c = u.contracts[0]
+    assert call_named(mut m, u, c, "deposit", [], addr(7), uint.U256.from_u64(100), false)? is .Ok
+    assert slot(m, "balances[7]") == uint.U256.from_u64(100)
+    assert slot(m, "total") == uint.U256.from_u64(100)
+    assert call_named(mut m, u, c, "withdraw", [uint.U256.from_u64(30)], addr(7), uint.U256.ZERO, false)? is .Ok
+    assert slot(m, "balances[7]") == uint.U256.from_u64(70)
+    // Started with 1000, paid 100 in, took 30 back out.
+    assert Machine.balance_of(m, addr(7)) == uint.U256.from_u64(930)
+}
+
+test "require stops a withdrawal that is too large" {
+    let pair = ready()
+    let u = pair.0
+    let m = pair.1
+    let c = u.contracts[0]
+    let halt = call_named(mut m, u, c, "withdraw", [uint.U256.from_u64(5)], addr(7), uint.U256.ZERO, false)?
+    assert halt is .Revert
+    assert m.reason == "require failed"
+}
+
+test "a modifier gates the call" {
+    let pair = ready()
+    let u = pair.0
+    let m = pair.1
+    let c = u.contracts[0]
+    assert call_named(mut m, u, c, "setOwner", [addr(5)], addr(9), uint.U256.ZERO, false)? is .Revert
+    assert slot(m, "owner") == addr(1)
+    assert call_named(mut m, u, c, "setOwner", [addr(5)], addr(1), uint.U256.ZERO, false)? is .Ok
+    assert slot(m, "owner") == addr(5)
+}
+
+test "checked arithmetic panics like solidity 0.8" {
+    let pair = ready()
+    let u = pair.0
+    let m = pair.1
+    let c = u.contracts[0]
+    let _ = call_named(mut m, u, c, "deposit", [], addr(7), uint.U256.from_u64(10), false)?
+    m.store.insert("balances[7]", word(uint.U256.MAX))
+    let halt = call_named(mut m, u, c, "deposit", [], addr(7), uint.U256.from_u64(1), false)?
+    assert halt is .Panic
+    assert m.reason == "arithmetic overflow in an addition"
+}
+
+test "loops and returns work" {
+    let pair = ready()
+    let u = pair.0
+    let m = pair.1
+    let c = u.contracts[0]
+    assert call_named(mut m, u, c, "sum", [uint.U256.from_u64(10)], addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.from_u64(55)
+    assert call_named(mut m, u, c, "half", [uint.U256.from_u64(9)], addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.from_u64(4)
+}
+
+test "symbolic arguments record the branches they cross" {
+    let pair = ready()
+    let u = pair.0
+    let m = pair.1
+    let c = u.contracts[0]
+    let _ = call_named(mut m, u, c, "withdraw", [uint.U256.from_u64(5)], addr(7), uint.U256.ZERO, true)?
+    assert m.branches.len() == 1
+    assert m.branches[0].taken == false
+    assert m.branches[0].rhs_sym is .Some(_)
+    assert m.inputs.len() == 1
+    assert m.inputs[0] == "amount"
+}
+
+// --- Behaviour taken from open issues on the tools slithered is measured against. ---
+
+test "a sender cannot attach ether it does not hold (crytic/echidna#1556)" {
+    let u = slithered.parse.file("v.sol", """
+pragma solidity 0.8.24;
+contract V {
+    uint256 public taken;
+    function pay() public payable { taken += msg.value; }
+}
+""")
+    let c = u.contracts[0]
+    let m = Machine.new(true)
+    Machine.set_balance(mut m, addr(7), uint.U256.from_u64(100))
+    let _ = deploy(mut m, u, c, addr(1))
+    // More than the sender holds: the whole transaction must come to nothing.
+    let halt = call_named(mut m, u, c, "pay", [], addr(7), uint.U256.from_u64(500), false)?
+    assert halt is .Revert
+    assert m.reason == "sender cannot afford msg.value"
+    assert slot(m, "taken") == uint.U256.ZERO
+    assert Machine.balance_of(m, addr(7)) == uint.U256.from_u64(100)
+    // Within its balance: the ether moves from the sender to the contract.
+    assert call_named(mut m, u, c, "pay", [], addr(7), uint.U256.from_u64(60), false)? is .Ok
+    assert slot(m, "taken") == uint.U256.from_u64(60)
+    assert Machine.balance_of(m, addr(7)) == uint.U256.from_u64(40)
+    assert Machine.balance_of(m, m.this_addr) == uint.U256.from_u64(60)
+}
+
+test "addmod and mulmod handle a zero modulus (a16z/halmos#595)" {
+    let u = slithered.parse.file("m.sol", """
+pragma solidity 0.8.24;
+contract M {
+    function a(uint256 x, uint256 y, uint256 n) public pure returns (uint256) { return addmod(x, y, n); }
+    function b(uint256 x, uint256 y, uint256 n) public pure returns (uint256) { return mulmod(x, y, n); }
+}
+""")
+    let c = u.contracts[0]
+    let m = Machine.new(true)
+    let _ = deploy(mut m, u, c, addr(1))
+    let args: Vec<uint.U256> = [uint.U256.MAX, uint.U256.MAX, uint.U256.from_u64(7)]
+    // Both must be computed at 512 bits, not wrapped first.
+    assert call_named(mut m, u, c, "a", args, addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.from_u64(2)
+    assert call_named(mut m, u, c, "b", args, addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.from_u64(1)
+    // A zero modulus reverts rather than crashing.
+    let zero_mod: Vec<uint.U256> = [uint.U256.ONE, uint.U256.ONE, uint.U256.ZERO]
+    assert call_named(mut m, u, c, "a", zero_mod, addr(1), uint.U256.ZERO, false)? is .Panic
+    assert call_named(mut m, u, c, "b", zero_mod, addr(1), uint.U256.ZERO, false)? is .Panic
+}
+
+test "bitwise not complements every bit (a16z/halmos#593)" {
+    let u = slithered.parse.file("n.sol", """
+pragma solidity 0.8.24;
+contract N {
+    function flip(uint256 x) public pure returns (uint256) { return ~x; }
+    function flipEq(uint256 x) public pure returns (uint256) { return ~(x == 1 ? uint256(1) : uint256(0)); }
+    function negate(uint256 x) public pure returns (bool) { return !(x == 1); }
+}
+""")
+    let c = u.contracts[0]
+    let m = Machine.new(true)
+    let _ = deploy(mut m, u, c, addr(1))
+    let one: Vec<uint.U256> = [uint.U256.ONE]
+    assert call_named(mut m, u, c, "flip", one, addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.wrapping_sub(uint.U256.MAX, uint.U256.ONE)
+    // `~(1 == 1)` is not `false`: it complements the 1 into MAX - 1.
+    assert call_named(mut m, u, c, "flipEq", one, addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.wrapping_sub(uint.U256.MAX, uint.U256.ONE)
+    // Logical negation stays separate.
+    assert call_named(mut m, u, c, "negate", one, addr(1), uint.U256.ZERO, false)? is .Ok
+    assert m.ret.n == uint.U256.ZERO
+}

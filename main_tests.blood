@@ -1,0 +1,67 @@
+namespace slithered
+
+test "the command line parses commands, flags and files" {
+    let cfg = parse_args(["detect", "a.sol", "--json", "--min", "medium", "--exclude", "timestamp,calls-loop", "b.sol"])
+    assert cfg.command == "detect"
+    assert cfg.files.len() == 2
+    assert cfg.files[0] == "a.sol"
+    assert cfg.files[1] == "b.sol"
+    assert cfg.json
+    assert cfg.min is .Medium
+    assert cfg.exclude.len() == 2
+    assert cfg.error == ""
+}
+
+test "fuzz and prove options reach the config" {
+    let cfg = parse_args(["fuzz", "t.sol", "--runs", "40", "--seq", "3", "--seed", "9", "--no-shrink", "--max-paths", "12"])
+    assert cfg.runs == 40
+    assert cfg.seq == 3
+    assert cfg.seed == 9
+    assert !cfg.shrink
+    assert cfg.max_paths == 12
+}
+
+test "bad usage is reported, not guessed at" {
+    assert parse_args(["detect", "--nope"]).error == "unknown option `--nope`"
+    assert parse_args(["detect", "--min"]).error == "--min needs a value"
+    assert parse_args(["detect", "--min", "sideways"]).error == "unknown severity `sideways`"
+    assert parse_args([]).command == "help"
+    assert parse_args(["detect", "-h"]).command == "help"
+}
+
+test "every advertised detector exists in the rule set" {
+    let listed = detector_list()
+    assert listed.contains("reentrancy-eth")
+    assert listed.contains("weak-prng")
+    assert listed.contains("naming-convention")
+    assert DETECTORS.len() == 50
+}
+
+test "detect, fuzz and prove run end to end over one source" {
+    let src = """
+pragma solidity 0.8.24;
+contract Demo {
+    uint256 public total;
+    function add(uint256 x) public { total += x; }
+    function echidna_total_small() public view returns (bool) { return total < 10; }
+    function check_add_grows(uint256 x) public pure { require(x < 5); assert(x + 1 > x); }
+}
+"""
+    let u = slithered.parse.file("Demo.sol", src)
+    let found = slithered.detect.unit(u)
+    assert found.len() > 0
+    let opts = slithered.fuzz.Options.standard()
+    opts.runs = 20
+    let fuzzed = slithered.fuzz.run(u, u.contracts[0], opts)
+    assert fuzzed.properties.len() == 1
+    assert fuzzed.failures.len() == 1
+    let proved = slithered.prove.run(u, u.contracts[0], slithered.prove.Options.standard())
+    // `check_add_grows` plus the `echidna_total_small` property (crytic/echidna#1537).
+    assert proved.checks.len() == 2
+    for i in 0..proved.checks.len() {
+        if proved.checks[i].func == "check_add_grows" { assert !proved.checks[i].broken }
+    }
+    assert slithered.report.fuzz_text(fuzzed).contains("echidna_total_small: FAILED")
+    assert slithered.report.prove_text(proved).contains("no counterexample")
+    assert slithered.report.findings_text("Demo.sol", found).contains("finding(s)")
+}

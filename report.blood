@@ -1,0 +1,298 @@
+namespace slithered.report
+
+/// A finding in the shape the JSON output uses.
+@derive(std.Json)
+priv struct FindingOut {
+    priv check: str
+    priv impact: str
+    priv confidence: str
+    priv contract: str
+    priv element: str
+    priv file: str
+    priv line: u64
+    priv description: str
+    priv title: str
+}
+
+@derive(std.Json)
+priv struct DetectOut {
+    priv success: bool
+    priv tool: str
+    priv file: str
+    priv count: u64
+    priv findings: Vec<FindingOut>
+}
+
+/// Slither-style console output for one file's findings.
+pub fn findings_text(
+    path: str,
+    findings: Vec<slithered.detect.Finding>,
+) -> str {
+    let s = ""
+    if findings.len() == 0 {
+        s.push("$path: no issues found\n")
+        return s
+    }
+    for i in 0..findings.len() {
+        let f = findings[i]
+        let where_at = if f.contract == "" { f.element.clone() } else { "${f.contract}.${f.element}" }
+        s.push(slithered.detect.severity_text(f.severity))
+        s.push(" (")
+        s.push(slithered.detect.confidence_text(f.confidence))
+        s.push(" confidence): ")
+        s.push(f.title)
+        s.push("\n  ")
+        s.push(where_at)
+        s.push(" at $path:${f.line}  [${f.rule}]\n  ")
+        s.push(f.detail)
+        s.push("\n\n")
+    }
+    s.push(summary(findings))
+    s
+}
+
+priv fn summary(findings: Vec<slithered.detect.Finding>) -> str {
+    let high: u64 = 0
+    let medium: u64 = 0
+    let low: u64 = 0
+    let info: u64 = 0
+    let opt: u64 = 0
+    for i in 0..findings.len() {
+        match findings[i].severity {
+            .High => high += 1,
+            .Medium => medium += 1,
+            .Low => low += 1,
+            .Informational => info += 1,
+            .Optimization => opt += 1,
+        }
+    }
+    "${findings.len()} finding(s): $high high, $medium medium, $low low, $info informational, $opt optimization\n"
+}
+
+pub fn findings_json(
+    path: str,
+    findings: Vec<slithered.detect.Finding>,
+) -> str {
+    let rows: Vec<FindingOut> = []
+    for i in 0..findings.len() {
+        let f = findings[i]
+        rows.push(FindingOut {
+            check: f.rule.clone(),
+            impact: slithered.detect.severity_text(f.severity),
+            confidence: slithered.detect.confidence_text(f.confidence),
+            contract: f.contract.clone(),
+            element: f.element.clone(),
+            file: path.clone(),
+            line: f.line,
+            description: f.detail.clone(),
+            title: f.title.clone(),
+        })
+    }
+    let out = DetectOut {
+        success: true,
+        tool: "slithered detect",
+        file: path.clone(),
+        count: rows.len(),
+        findings: rows,
+    }
+    std.json.encode(out)
+}
+
+// ------------------------------------------------------------------- fuzz
+
+@derive(std.Json)
+priv struct StepOut {
+    priv call: str
+    priv args: Vec<str>
+    priv from: str
+    priv value: str
+}
+
+@derive(std.Json)
+priv struct FailureOut {
+    priv property: str
+    priv kind: str
+    priv reason: str
+    priv sequence: Vec<StepOut>
+}
+
+@derive(std.Json)
+priv struct FuzzOut {
+    priv tool: str
+    priv contract: str
+    priv properties: Vec<str>
+    priv runs: u64
+    priv calls: u64
+    priv passed: bool
+    priv failures: Vec<FailureOut>
+}
+
+pub fn fuzz_text(report: slithered.fuzz.Report) -> str {
+    let s = "fuzzing ${report.contract}\n"
+    if report.properties.len() == 0 {
+        s.push("  no echidna_* or invariant_* properties declared\n")
+    }
+    for i in 0..report.properties.len() {
+        let name: str = report.properties[i]
+        let broke = failure_for(report, name)
+        if broke is .Some(_) {
+            s.push("  $name: FAILED\n")
+        } else {
+            s.push("  $name: passed (${report.runs} runs, ${report.calls} calls)\n")
+        }
+    }
+    for i in 0..report.failures.len() {
+        let bad = report.failures[i]
+        s.push("\n")
+        s.push(if bad.kind is .Assertion { "assertion failed" } else { "property failed" })
+        s.push(": ${bad.property}\n  ${bad.why}\n  call sequence (shrunk from ${bad.tried} calls):\n")
+        for k in 0..bad.steps.len() {
+            s.push("    ")
+            s.push(step_text(bad.steps[k]))
+            s.push("\n")
+        }
+    }
+    if report.failures.len() == 0 && report.properties.len() > 0 {
+        s.push("\nall properties held over ${report.runs} runs and ${report.calls} calls\n")
+    }
+    for i in 0..report.notes.len() {
+        s.push("note: ${report.notes[i]}\n")
+    }
+    s
+}
+
+priv fn step_text(step: slithered.fuzz.Step) -> str {
+    let s = "${step.func}("
+    for i in 0..step.args.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${step.args[i]}")
+    }
+    s.push(") from ${step.sender}")
+    if !uint.U256.is_zero(step.value) { s.push(" with value ${step.value}") }
+    s
+}
+
+priv fn failure_for(
+    report: slithered.fuzz.Report,
+    name: str,
+) -> Option<view slithered.fuzz.Failure> from { report } {
+    for i in 0..report.failures.len() {
+        if report.failures[i].property == name { return report.failures.get_view(i) }
+    }
+    .None
+}
+
+pub fn fuzz_json(report: slithered.fuzz.Report) -> str {
+    let rows: Vec<FailureOut> = []
+    for i in 0..report.failures.len() {
+        let bad = report.failures[i]
+        let seq: Vec<StepOut> = []
+        for k in 0..bad.steps.len() {
+            let step = bad.steps[k]
+            let args: Vec<str> = []
+            for a in 0..step.args.len() {
+                args.push("${step.args[a]}")
+            }
+            seq.push(StepOut {
+                call: step.func.clone(),
+                args,
+                from: "${step.sender}",
+                value: "${step.value}",
+            })
+        }
+        rows.push(FailureOut {
+            property: bad.property.clone(),
+            kind: if bad.kind is .Assertion { "assertion" } else { "property" },
+            reason: bad.why.clone(),
+            sequence: seq,
+        })
+    }
+    std.json.encode(FuzzOut {
+        tool: "slithered fuzz",
+        contract: report.contract.clone(),
+        properties: report.properties.clone(),
+        runs: report.runs,
+        calls: report.calls,
+        passed: rows.len() == 0,
+        failures: rows,
+    })
+}
+
+// ------------------------------------------------------------------ prove
+
+@derive(std.Json)
+priv struct CheckOut {
+    priv function: str
+    priv result: str
+    priv paths: u64
+    priv reason: str
+    priv counterexample: Vec<str>
+    priv bounded: bool
+}
+
+@derive(std.Json)
+priv struct ProveOut {
+    priv tool: str
+    priv contract: str
+    priv passed: bool
+    priv checks: Vec<CheckOut>
+}
+
+pub fn prove_text(report: slithered.prove.Report) -> str {
+    let s = "checking ${report.contract}\n"
+    for i in 0..report.checks.len() {
+        let ch = report.checks[i]
+        if ch.broken {
+            s.push("  ${ch.func}: COUNTEREXAMPLE\n")
+            s.push("    ${ch.why}\n")
+            s.push("    ${slithered.prove.Model.show(ch.model)}\n")
+            s.push("    explored ${ch.paths} path(s)\n")
+        } else if ch.all_reverted && ch.paths > 0 {
+            s.push("  ${ch.func}: every path reverted after ${ch.paths} attempt(s); the `require`s may be too strict to reach the assertion\n")
+        } else if ch.exhausted && !ch.hit_bound {
+            s.push("  ${ch.func}: no counterexample in ${ch.paths} path(s) (search exhausted; not a proof)\n")
+        } else {
+            s.push("  ${ch.func}: no counterexample in ${ch.paths} path(s) (search bound reached)\n")
+        }
+    }
+    for i in 0..report.notes.len() {
+        s.push("note: ${report.notes[i]}\n")
+    }
+    s
+}
+
+pub fn prove_json(report: slithered.prove.Report) -> str {
+    let rows: Vec<CheckOut> = []
+    let passed = true
+    for i in 0..report.checks.len() {
+        let ch = report.checks[i]
+        if ch.broken { passed = false }
+        let model: Vec<str> = []
+        for k in 0..ch.model.values.len() {
+            let name: str = if k < ch.model.names.len() { ch.model.names[k].clone() } else { "arg$k" }
+            model.push("$name = ${ch.model.values[k]}")
+        }
+        rows.push(CheckOut {
+            function: ch.func.clone(),
+            result: if ch.broken {
+                "counterexample"
+            } else if ch.all_reverted && ch.paths > 0 {
+                "all-paths-reverted"
+            } else if ch.exhausted && !ch.hit_bound {
+                "no-counterexample-exhausted"
+            } else {
+                "no-counterexample-bounded"
+            },
+            paths: ch.paths,
+            reason: ch.why.clone(),
+            counterexample: model,
+            bounded: ch.hit_bound,
+        })
+    }
+    std.json.encode(ProveOut {
+        tool: "slithered prove",
+        contract: report.contract.clone(),
+        passed,
+        checks: rows,
+    })
+}

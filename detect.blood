@@ -1,0 +1,1683 @@
+namespace slithered.detect
+
+/// How bad a finding is, in Slither's vocabulary.
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity {
+    Informational
+    Optimization
+    Low
+    Medium
+    High
+}
+
+/// How sure the rule is.
+@derive(Copy, Eq, Ord, Show)
+pub enum Confidence {
+    Low
+    Medium
+    High
+}
+
+/// One reported issue.
+pub struct Finding {
+    pub rule: str
+    pub title: str
+    pub severity: Severity
+    pub confidence: Confidence
+    pub contract: str
+    pub element: str
+    pub line: u64
+    pub detail: str
+}
+
+pub fn severity_text(s: Severity) -> str {
+    match s {
+        .Informational => "Informational",
+        .Optimization => "Optimization",
+        .Low => "Low",
+        .Medium => "Medium",
+        .High => "High",
+    }
+}
+
+pub fn confidence_text(c: Confidence) -> str {
+    match c {
+        .Low => "Low",
+        .Medium => "Medium",
+        .High => "High",
+    }
+}
+
+pub fn parse_severity(s: str) -> Option<Severity> {
+    match std.text.ascii_lower_str(s) {
+        "informational" | "info" => .Some(.Informational),
+        "optimization" | "opt" => .Some(.Optimization),
+        "low" => .Some(.Low),
+        "medium" | "med" => .Some(.Medium),
+        "high" => .Some(.High),
+        _ => .None,
+    }
+}
+
+priv struct Ctx {
+    priv contract: str
+    priv element: str
+}
+
+priv fn emit(
+    mut out: Vec<Finding>,
+    ctx: Ctx,
+    rule: str,
+    title: str,
+    severity: Severity,
+    confidence: Confidence,
+    line: u64,
+    detail: str,
+) {
+    out.push(Finding {
+        rule: rule.clone(),
+        title: title.clone(),
+        severity,
+        confidence,
+        contract: ctx.contract.clone(),
+        element: ctx.element.clone(),
+        line,
+        detail: detail.clone(),
+    })
+}
+
+/// Runs every detector over one parsed file.
+pub fn unit(u: slithered.ast.Unit) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    check_pragma(u, mut out)
+    // Flatten and walk every contract up front: a base's state is often only written by a
+    // contract that inherits from it, and the state rules need to see that.
+    let fulls: Vec<slithered.ast.Contract> = []
+    let all_flows: Vec<Vec<slithered.flow.Flow>> = []
+    for ci in 0..u.contracts.len() {
+        let full = slithered.ast.Unit.flattened(u, u.contracts[ci])
+        let flows: Vec<slithered.flow.Flow> = []
+        for i in 0..full.funcs.len() {
+            flows.push(slithered.flow.Flow.of(u, full.funcs[i]))
+        }
+        fulls.push(full)
+        all_flows.push(flows)
+    }
+    for ci in 0..u.contracts.len() {
+        contract(u, u.contracts[ci], ci, fulls, all_flows, mut out)
+    }
+    sort_findings(mut out)
+    out
+}
+
+priv fn sort_findings(mut out: Vec<Finding>) {
+    out.sort_by { a, b =>
+        let by_sev = b.severity.cmp(a.severity)
+        if by_sev is .Equal { a.line.cmp(b.line) } else { by_sev }
+    }
+}
+
+// --------------------------------------------------------------- file level
+
+priv fn check_pragma(u: slithered.ast.Unit, mut out: Vec<Finding>) {
+    let ctx = Ctx { contract: "", element: "pragma" }
+    if u.pragma == "" {
+        emit(mut out, ctx, "solc-version", "No solidity pragma", .Informational, .High, 1,
+            "The file declares no `pragma solidity`, so the compiler version is unpinned.")
+        return
+    }
+    if u.pragma.contains("^") || u.pragma.contains(">") {
+        emit(mut out, ctx, "solc-version", "Floating pragma", .Informational, .High, u.pragma_line,
+            "`${u.pragma}` lets the file compile with versions it was never tested against; pin an exact version.")
+    }
+    if pre_0_8(u.pragma) && has_implementation(u) {
+        emit(mut out, ctx, "unchecked-arithmetic", "Compiler older than 0.8 has no overflow checks",
+            .Low, .High, u.pragma_line,
+            "`${u.pragma}` selects a compiler whose arithmetic wraps silently; use 0.8.x or SafeMath.")
+    }
+}
+
+/// The minor version a pragma asks for, or 99 when there is none to read.
+pub fn pragma_minor(pragma: str) -> u64 {
+    let at = pragma.find("0.") ?? return 99
+    let rest: view str = pragma[at + 2..]
+    let end = rest.find(".") ?? rest.len()
+    std.num.parse_u64(rest[0..end]) ?? 99
+}
+
+/// True when the file contains at least one function body.
+priv fn has_implementation(u: slithered.ast.Unit) -> bool {
+    for ci in 0..u.contracts.len() {
+        let c = u.contracts[ci]
+        for i in 0..c.funcs.len() {
+            if c.funcs[i].has_body { return true }
+        }
+    }
+    false
+}
+
+/// True when the pragma's first version number is below 0.8.
+priv fn pre_0_8(pragma: str) -> bool { pragma_minor(pragma) < 8 }
+
+// ----------------------------------------------------------- contract level
+
+priv fn contract(
+    u: slithered.ast.Unit,
+    own: slithered.ast.Contract,
+    ci: u64,
+    fulls: Vec<slithered.ast.Contract>,
+    all_flows: Vec<Vec<slithered.flow.Flow>>,
+    mut out: Vec<Finding>,
+) {
+    // Rules look up names on the flattened contract (so inherited state, modifiers and
+    // functions are visible) but report only on the members this contract declares.
+    let c = fulls[ci]
+    let flows = all_flows[ci]
+    for i in 0..own.funcs.len() {
+        if i >= flows.len() { break }
+        func(u, c, c.funcs[i], flows[i], mut out)
+    }
+    check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)
+    check_shadowed_state(u, own, mut out)
+    check_dead_code(u, c, own, flows, mut out)
+    check_unused_declarations(c, own, flows, mut out)
+    check_locked_ether(u, c, own, flows, mut out)
+    check_event_params(own, mut out)
+    check_external_functions(u, c, own, flows, mut out)
+    if !is_cap_words(own.name) && own.kind != "file" {
+        let ctx = Ctx { contract: own.name.clone(), element: own.name.clone() }
+        emit(mut out, ctx, "naming-convention", "Contract name is not CapWords", .Informational, .High,
+            own.line, "`${own.name}` should be named in CapWords.")
+    }
+}
+
+priv fn check_state_vars(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    ci: u64,
+    fulls: Vec<slithered.ast.Contract>,
+    all_flows: Vec<Vec<slithered.flow.Flow>>,
+    flows: Vec<slithered.flow.Flow>,
+    mut out: Vec<Finding>,
+) {
+    // An abstract contract leaves its state to whoever implements it; a library has no
+    // storage at all; and a contract that drops into assembly can write state invisibly.
+    let abstract_base = is_abstract(own) || own.kind == "library" || writes_in_assembly(flows)
+    for si in 0..own.state.len() {
+        if si >= c.state.len() { break }
+        let v = own.state[si]
+        if v.is_constant || v.name == "" { continue }
+        let ctx = Ctx { contract: c.name.clone(), element: v.name.clone() }
+        let written = false
+        let written_outside_ctor = false
+        let read = false
+        for fi in 0..flows.len() {
+            if slithered.flow.Flow.writes_to(flows[fi], v.name) {
+                written = true
+                if !is_initializer(c.funcs[fi], c.name) { written_outside_ctor = true }
+            }
+            if slithered.flow.Flow.reads_name(flows[fi], v.name) { read = true }
+        }
+        if !written && written_by_descendant(u, own.name, ci, fulls, all_flows, v.name) {
+            written = true
+            written_outside_ctor = true
+        }
+        // Only worth reporting when something actually reads the zero value back.
+        if !written && read && !abstract_base && v.init is .None && !v.is_immutable {
+            emit(mut out, ctx, "uninitialized-state", "State variable is never initialized",
+                .High, .Medium, v.line,
+                "`${v.name}` is never written, so every read returns the zero value.")
+        }
+        // `constant` needs a value the compiler can fold, so `= msg.sender` disqualifies it.
+        let foldable = if v.init is .Some(e) { is_constant_expr(u, e, 0) } else { true }
+        if !written && !abstract_base && can_be_constant(v.ty) && foldable {
+            emit(mut out, ctx, "constable-states", "State variable could be constant",
+                .Optimization, .High, v.line,
+                "`${v.name}` is never written; mark it `constant`.")
+        }
+        let has_immutable = pragma_minor(u.pragma) >= 6
+        if written && !written_outside_ctor && !v.is_immutable && !v.is_constant && !abstract_base
+            && has_immutable {
+            emit(mut out, ctx, "immutable-states", "State variable could be immutable",
+                .Optimization, .High, v.line,
+                "`${v.name}` is only written in the constructor; mark it `immutable`.")
+        }
+        if !read && v.vis is .Private {
+            emit(mut out, ctx, "unused-state", "State variable is never read", .Informational, .High,
+                v.line, "`${v.name}` is private and never read.")
+        }
+        if v.is_constant && !is_upper_snake(v.name) {
+            emit(mut out, ctx, "naming-convention", "Constant is not UPPER_CASE_WITH_UNDERSCORES",
+                .Informational, .High, v.line, "`${v.name}` is constant but not UPPER_CASE.")
+        }
+    }
+}
+
+/// An address in an event that callers cannot filter on.
+priv fn check_event_params(own: slithered.ast.Contract, mut out: Vec<Finding>) {
+    for i in 0..own.events.len() {
+        if i >= own.event_params.len() { continue }
+        let params: str = own.event_params[i]
+        if !params.contains("address") { continue }
+        let parts = params.split(",")
+        for k in 0..parts.len() {
+            let part: str = parts[k]
+            if !part.contains("address") || part.contains("indexed") { continue }
+            let ctx = Ctx { contract: own.name.clone(), element: own.events[i].clone() }
+            emit(mut out, ctx, "unindexed-event-address", "Event address parameter is not indexed",
+                .Informational, .High, own.line,
+                "`${own.events[i]}` carries an address that is not `indexed`, so off-chain listeners cannot filter on it.")
+            break
+        }
+    }
+}
+
+priv fn writes_in_assembly(flows: Vec<slithered.flow.Flow>) -> bool {
+    for i in 0..flows.len() {
+        if flows[i].assembly_lines.len() > 0 { return true }
+    }
+    false
+}
+
+/// A contract with an unimplemented function cannot be deployed on its own.
+pub fn is_abstract(c: slithered.ast.Contract) -> bool {
+    if c.kind == "interface" || c.kind == "abstract" { return true }
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        if !f.has_body && !f.is_modifier { return true }
+    }
+    false
+}
+
+/// Solidity 0.4 named the constructor after its contract.
+priv fn is_initializer(f: slithered.ast.Func, contract_name: str) -> bool {
+    f.is_constructor || f.name == contract_name
+}
+
+/// True when a contract that inherits from `ancestor` writes the variable.
+priv fn written_by_descendant(
+    u: slithered.ast.Unit,
+    ancestor: str,
+    ci: u64,
+    fulls: Vec<slithered.ast.Contract>,
+    all_flows: Vec<Vec<slithered.flow.Flow>>,
+    name: str,
+) -> bool {
+    for i in 0..u.contracts.len() {
+        if i == ci { continue }
+        if !descends_from(u, u.contracts[i], ancestor, 0) { continue }
+        let flows = all_flows[i]
+        for k in 0..flows.len() {
+            if slithered.flow.Flow.writes_to(flows[k], name) { return true }
+        }
+    }
+    false
+}
+
+priv fn descends_from(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    ancestor: str,
+    depth: u64,
+) -> bool {
+    if depth > 16 { return false }
+    for i in 0..c.bases.len() {
+        let base: str = c.bases[i]
+        if base == ancestor { return true }
+        let .Some(parent) = slithered.ast.Unit.contract(u, base) else { continue }
+        if descends_from(u, parent, ancestor, depth + 1) { return true }
+    }
+    false
+}
+
+/// True when the compiler could fold this expression at compile time.
+priv fn is_constant_expr(u: slithered.ast.Unit, id: u64, depth: u64) -> bool {
+    if depth > 16 { return false }
+    match u.exprs[id] {
+        .Num { text } => true,
+        .Text { text } => true,
+        .Name { name } => name == "true" || name == "false",
+        .Unary { op, rhs } => is_constant_expr(u, rhs, depth + 1),
+        .Binary { op, lhs, rhs } => {
+            is_constant_expr(u, lhs, depth + 1) && is_constant_expr(u, rhs, depth + 1)
+        },
+        .Call { callee, args, .. } => {
+            if !is_cast(slithered.ast.Unit.callee_name(u, callee)) { return false }
+            for i in 0..args.len() {
+                if !is_constant_expr(u, args[i], depth + 1) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Only value types can be `constant` in Solidity.
+priv fn can_be_constant(ty: str) -> bool {
+    if ty.starts_with("mapping") { return false }
+    if ty.contains("[") { return false }
+    true
+}
+
+/// Payable contracts with no way to move ether out.
+priv fn check_locked_ether(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    mut out: Vec<Finding>,
+) {
+    if c.kind == "interface" || c.kind == "library" { return }
+    // An abstract contract cannot be deployed on its own, so its ether is not stuck yet.
+    if is_abstract(own) || is_abstract(c) { return }
+    let payable = false
+    let line: u64 = c.line
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].mutability is .Payable {
+            payable = true
+            line = c.funcs[i].line
+        }
+    }
+    if !payable { return }
+    for fi in 0..flows.len() {
+        let fl = flows[fi]
+        for k in 0..fl.calls.len() {
+            let call = fl.calls[k]
+            if slithered.flow.Call.sends_value(call) { return }
+            if call.name == "selfdestruct" || call.name == "suicide" { return }
+            // A proxy forwards whatever it receives to its implementation.
+            if call.name == "delegatecall" { return }
+        }
+        if fl.assembly_lines.len() > 0 { return }
+    }
+    let ctx = Ctx { contract: c.name.clone(), element: c.name.clone() }
+    emit(mut out, ctx, "locked-ether", "Contract accepts ether with no way to withdraw it",
+        .Medium, .High, line,
+        "`${c.name}` has a payable function but never sends ether out, so deposits are stuck.")
+}
+
+/// Public functions never called from inside the contract can be external.
+priv fn check_external_functions(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    mut out: Vec<Finding>,
+) {
+    for i in 0..own.funcs.len() {
+        let f = c.funcs[i]
+        if !(f.vis is .Public) || f.is_constructor || f.is_modifier || !f.has_body { continue }
+        let called = false
+        for fi in 0..flows.len() {
+            if slithered.flow.Flow.calls_name(flows[fi], f.name) { called = true }
+        }
+        if called { continue }
+        let ctx = Ctx { contract: c.name.clone(), element: f.name.clone() }
+        emit(mut out, ctx, "external-function", "Public function could be external",
+            .Optimization, .High, f.line,
+            "`${f.name}` is never called internally; `external` avoids copying arguments to memory.")
+    }
+}
+
+// ----------------------------------------------------------- function level
+
+priv fn func(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    mut out: Vec<Finding>,
+) {
+    if !f.has_body { return }
+    let ctx = Ctx { contract: c.name.clone(), element: f.name.clone() }
+    let guarded = has_access_control(u, c, f, fl)
+    let exposed = is_exposed(f) && !f.is_modifier
+
+    check_reentrancy(u, c, f, fl, ctx, mut out)
+    check_calls(u, c, f, fl, ctx, guarded, exposed, mut out)
+    check_ignored_results(u, fl, ctx, mut out)
+    check_origin(fl, ctx, f, mut out)
+    check_loops(u, c, fl, ctx, mut out)
+    check_zero_address(u, c, f, fl, ctx, mut out)
+    check_shadowing(c, f, fl, ctx, mut out)
+    check_expr_patterns(u, fl, ctx, mut out)
+    check_dangerous_equality(u, f, fl, ctx, mut out)
+    check_assembly(u, f, fl, ctx, mut out)
+    check_deprecated(u, fl, ctx, mut out)
+    check_msg_value(f, fl, ctx, mut out)
+    check_array_length(c, fl, ctx, mut out)
+    check_balance_reliance(u, c, f, fl, ctx, mut out)
+    check_block_duration(u, c, f, fl, ctx, mut out)
+    check_storage_pointer(u, f, ctx, mut out)
+    check_encode_packed(u, c, f, fl, ctx, mut out)
+    check_modifier_shape(u, f, ctx, mut out)
+    check_events_maths(c, f, fl, ctx, exposed, mut out)
+    check_access_gap(u, c, f, fl, ctx, guarded, exposed, mut out)
+    if exposed && !is_mixed_case(f.name) && !f.is_constructor && !is_harness_name(f.name) {
+        emit(mut out, ctx, "naming-convention", "Function name is not mixedCase", .Informational, .High,
+            f.line, "`${f.name}` should be named in mixedCase.")
+    }
+}
+
+/// State written after an external call, split the way Slither splits it: one finding per
+/// call site, listing the variables, rather than one per variable.
+priv fn check_reentrancy(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    if has_modifier_like(f, "nonreentrant") { return }
+    let handled: Vec<str> = []
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if !slithered.flow.Call.is_external(call) { continue }
+        let target = call_text(call)
+        if seen_name(handled, target) { continue }
+        let dangerous: Vec<str> = []
+        let benign: Vec<str> = []
+        for w in 0..fl.writes.len() {
+            let write = fl.writes[w]
+            if write.order <= call.order { continue }
+            if !is_state(c, write.name) { continue }
+            // Slither's split: the write is dangerous when this function already decided
+            // something from that variable at or before the call.
+            if slithered.flow.Flow.reads_before(fl, write.name, call.order) {
+                if !seen_name(dangerous, write.name) { dangerous.push(write.name.clone()) }
+            } else {
+                if !seen_name(benign, write.name) { benign.push(write.name.clone()) }
+            }
+        }
+        let after_emit = emits_after(fl, call.order)
+        if dangerous.len() == 0 && benign.len() == 0 && !after_emit { continue }
+        handled.push(target.clone())
+        let capped = slithered.flow.Call.gas_capped(call)
+        if dangerous.len() > 0 {
+            let names = std.text.join(dangerous, ", ")
+            if capped {
+                emit(mut out, ctx, "reentrancy-unlimited-gas", "State written after a gas-capped transfer",
+                    .Informational, .Medium, call.line,
+                    "`${f.name}` sends through `$target`, then writes `$names`. `${call.name}` forwards only 2300 gas, so re-entry is limited, but the ordering is still wrong.")
+            } else if slithered.flow.Call.sends_value(call) {
+                emit(mut out, ctx, "reentrancy-eth", "State written after a value-sending external call",
+                    .High, .Medium, call.line,
+                    "`${f.name}` reads `$names`, calls `$target` with ether and all remaining gas, and only then writes `$names` back; the callee can re-enter and withdraw repeatedly.")
+            } else {
+                emit(mut out, ctx, "reentrancy-no-eth", "State written after an external call",
+                    .Medium, .Medium, call.line,
+                    "`${f.name}` reads `$names`, calls `$target`, and only then writes `$names` back; the callee can re-enter before the write lands.")
+            }
+        }
+        if benign.len() > 0 {
+            let names = std.text.join(benign, ", ")
+            emit(mut out, ctx, "reentrancy-benign", "State written after an external call",
+                .Low, .Medium, call.line,
+                "`${f.name}` writes `$names` after calling `$target`. Nothing in this function read those before the call, so re-entry cannot act on a stale value.")
+        }
+        if after_emit {
+            emit(mut out, ctx, "reentrancy-events", "Event emitted after an external call",
+                .Low, .Medium, call.line,
+                "`${f.name}` emits after calling `$target`, so off-chain listeners can see the events out of order.")
+        }
+    }
+}
+
+/// True when the function emits an event after the given step.
+priv fn emits_after(fl: slithered.flow.Flow, order: u64) -> bool {
+    for i in 0..fl.emit_orders.len() {
+        if fl.emit_orders[i] > order { return true }
+    }
+    false
+}
+
+priv fn seen_name(seen: Vec<str>, name: str) -> bool {
+    for i in 0..seen.len() {
+        let s: str = seen[i]
+        if s == name { return true }
+    }
+    false
+}
+
+priv fn call_text(c: slithered.flow.Call) -> str {
+    if c.base == "" { return c.name.clone() }
+    let s = c.base.clone()
+    s.push(".")
+    s.push(c.name)
+    s
+}
+
+/// Low-level call results, arbitrary destinations, delegatecall and selfdestruct.
+priv fn check_calls(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    guarded: bool,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        let target = call_text(call)
+        if (call.name == "call" || call.name == "staticcall") && !call.result_used {
+            emit(mut out, ctx, "unchecked-lowlevel", "Return value of a low-level call is ignored",
+                .Medium, .High, call.line,
+                "`$target` can fail silently; check the returned success flag.")
+        }
+        if call.name == "send" && !call.result_used {
+            emit(mut out, ctx, "unchecked-send", "Return value of `send` is ignored", .Medium, .High,
+                call.line, "`$target` returns false on failure instead of reverting.")
+        }
+        if call.name == "delegatecall" {
+            let sev: Severity = if param_derived(f, call.base) { .High } else { .Medium }
+            let conf: Confidence = if param_derived(f, call.base) { .High } else { .Low }
+            emit(mut out, ctx, "controlled-delegatecall", "Delegatecall to an address the caller picks",
+                sev, conf, call.line,
+                "`$target` runs foreign code against this contract's storage.")
+        }
+        if (call.name == "transfer" || call.name == "transferFrom")
+            && call.args.len() >= 2
+            && !call.result_used
+            && slithered.flow.Call.is_external(call)
+            && !holds_nft(c, f, fl, call.base) {
+            emit(mut out, ctx, "unchecked-transfer", "Return value of an ERC-20 transfer is ignored",
+                .High, .Medium, call.line,
+                "`$target` returns a bool that some tokens use to report failure instead of reverting.")
+        }
+        if call.name == "transferFrom" && call.args.len() >= 3 && exposed && !guarded {
+            let from = slithered.ast.Unit.text_of(u, call.args[0])
+            if param_derived(f, from) && !checks_a_signature(fl) {
+                emit(mut out, ctx, "arbitrary-send-erc20", "Token is pulled from a caller-chosen address",
+                    .High, .Medium, call.line,
+                    "`$target` takes `$from` from the caller, so anyone who has approved this contract can be drained.")
+            }
+        }
+        if call.name == "selfdestruct" || call.name == "suicide" {
+            if exposed && !guarded {
+                emit(mut out, ctx, "suicidal", "Anyone can destroy the contract", .High, .High,
+                    call.line, "`${f.name}` is callable by anyone and reaches `${call.name}`.")
+            }
+        }
+        if slithered.flow.Call.sends_value(call) && exposed && !guarded {
+            let dest = if call.base == "" { "" } else { call.base.clone() }
+            if param_derived(f, dest) {
+                emit(mut out, ctx, "arbitrary-send-eth", "Ether is sent to a caller-chosen address",
+                    .High, .Medium, call.line,
+                    "`$target` sends ether to `$dest`, which comes straight from the call arguments.")
+            }
+        }
+        if call.name == "call" || call.name == "delegatecall" || call.name == "staticcall" {
+            emit(mut out, ctx, "low-level-calls", "Low-level call", .Informational, .High, call.line,
+                "`$target` bypasses the type checker: it cannot report a missing function and returns success for a call to an address with no code.")
+        }
+        if call.in_loop && slithered.flow.Call.is_external(call) {
+            emit(mut out, ctx, "calls-loop", "External call inside a loop", .Low, .Medium, call.line,
+                "`$target` runs once per iteration; one failing callee blocks the whole loop.")
+        }
+    }
+}
+
+/// `(bool ok, ) = x.call(...)` where `ok` is never looked at.
+priv fn check_ignored_results(
+    u: slithered.ast.Unit,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for i in 0..fl.decl_names.len() {
+        let name: str = fl.decl_names[i]
+        if name == "" { continue }
+        if u.exprs[fl.decl_inits[i]] is .Call { callee, .. } {
+            let called = slithered.ast.Unit.callee_name(u, callee)
+            if !slithered.flow.is_lowlevel(called) { continue }
+            if slithered.flow.Flow.reads_name(fl, name) { continue }
+            emit(mut out, ctx, "unchecked-lowlevel", "Low-level call result is captured but never checked",
+                .Medium, .High, fl.decl_lines[i],
+                "`$name` holds whether `$called` succeeded, and nothing reads it.")
+        }
+    }
+}
+
+/// ERC-721 and ERC-1155 transfers return nothing, so there is no value to check.
+priv fn holds_nft(
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    base: str,
+) -> bool {
+    if base == "" { return true }
+    let ty = slithered.flow.Flow.type_of(fl, base)
+    let declared = if ty != "" { ty } else { state_type(c, base) }
+    if declared == "" { return false }
+    declared.contains("721") || declared.contains("1155")
+}
+
+priv fn state_type(c: slithered.ast.Contract, name: str) -> str {
+    for i in 0..c.state.len() {
+        if c.state[i].name == name { return c.state[i].ty.clone() }
+    }
+    ""
+}
+
+priv fn check_origin(
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    f: slithered.ast.Func,
+    mut out: Vec<Finding>,
+) {
+    for i in 0..fl.reads.len() {
+        let r: str = fl.reads[i]
+        if r == "tx.origin" {
+            emit(mut out, ctx, "tx-origin", "Authorization uses tx.origin", .Medium, .Medium, f.line,
+                "`tx.origin` is the externally owned account at the start of the transaction, so a contract the user calls can act for them; use `msg.sender`.")
+            return
+        }
+    }
+}
+
+priv fn check_loops(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for w in 0..fl.writes.len() {
+        if fl.writes[w].in_loop && is_state(c, fl.writes[w].name) {
+            emit(mut out, ctx, "costly-loop", "Storage is written inside a loop", .Informational, .Medium,
+                fl.writes[w].line,
+                "`${fl.writes[w].target}` is written on every iteration; each write costs gas and the loop can run out.")
+            break
+        }
+    }
+    for i in 0..fl.expr_ids.len() {
+        if u.exprs[fl.expr_ids[i]] is .Member { base, field } {
+            let text = slithered.ast.Unit.text_of(u, fl.expr_ids[i])
+            if text == "msg.value" && in_loop_line(fl, fl.expr_lines[i]) {
+                emit(mut out, ctx, "msg-value-loop", "msg.value is used inside a loop", .High, .Medium,
+                    fl.expr_lines[i],
+                    "`msg.value` keeps its full value on every iteration, so the same ether is counted repeatedly.")
+                break
+            }
+        }
+    }
+}
+
+priv fn in_loop_line(fl: slithered.flow.Flow, line: u64) -> bool {
+    for i in 0..fl.calls.len() {
+        if fl.calls[i].in_loop && fl.calls[i].line == line { return true }
+    }
+    for i in 0..fl.writes.len() {
+        if fl.writes[i].in_loop && fl.writes[i].line == line { return true }
+    }
+    false
+}
+
+/// An address parameter stored without a zero check.
+priv fn check_zero_address(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        if !p.ty.starts_with("address") || p.name == "" { continue }
+        let used = false
+        let line: u64 = f.line
+        let how = "reaches storage"
+        for w in 0..fl.writes.len() {
+            if !is_state(c, fl.writes[w].name) { continue }
+            if !mentions_name(fl.writes[w].value, p.name) { continue }
+            used = true
+            line = fl.writes[w].line
+        }
+        for k in 0..fl.calls.len() {
+            let call = fl.calls[k]
+            if call.base == "" { continue }
+            if !mentions_name(call.base, p.name) { continue }
+            used = true
+            line = call.line
+            how = "is called or paid"
+        }
+        if !used { continue }
+        if !slithered.flow.Flow.reads_name(fl, p.name) { continue }
+        if checked_against_zero(u, fl, p.name) { continue }
+        emit(mut out, ctx, "missing-zero-check", "Address argument is used without a zero check",
+            .Low, .Medium, line,
+            "`${p.name}` $how without `require(${p.name} != address(0))`, so a mistyped call can lose funds or brick the contract.")
+    }
+}
+
+/// True when `text` uses `name` as a whole identifier.
+priv fn mentions_name(text: str, name: str) -> bool {
+    if name == "" { return false }
+    loop (from: u64 = 0) {
+        let at = text.find_from(name, from) ?? break false
+        let before_ok = at == 0 || !is_word_byte(text.byte(at - 1))
+        let after = at + name.len()
+        let after_ok = after >= text.len() || !is_word_byte(text.byte(after))
+        if before_ok && after_ok { break true }
+        continue(at + 1)
+    }
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn checked_against_zero(u: slithered.ast.Unit, fl: slithered.flow.Flow, name: str) -> bool {
+    for i in 0..fl.checks.len() {
+        if mentions_zero_check(u, fl.checks[i], name) { return true }
+    }
+    for i in 0..fl.expr_ids.len() {
+        if mentions_zero_check(u, fl.expr_ids[i], name) { return true }
+    }
+    false
+}
+
+priv fn mentions_zero_check(u: slithered.ast.Unit, id: u64, name: str) -> bool {
+    if u.exprs[id] is .Binary { op, lhs, rhs } {
+        if op is .Ne | .Eq {
+            let a = slithered.ast.Unit.text_of(u, lhs)
+            let b = slithered.ast.Unit.text_of(u, rhs)
+            let touches = a == name || b == name
+            let zero = a == "address(0)" || b == "address(0)" || a == "0" || b == "0"
+            if touches && zero { return true }
+        }
+    }
+    false
+}
+
+priv fn check_shadowing(
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    let said = false
+    for i in 0..fl.locals.len() {
+        let name: str = fl.locals[i]
+        if name == "" { continue }
+        if is_builtin_name(name) {
+            emit(mut out, ctx, "shadowing-builtin", "Local variable shadows a Solidity built-in",
+                .Low, .High, f.line,
+                "`$name` in `${f.name}` hides the built-in of the same name.")
+            continue
+        }
+        if said { continue }
+        let what = if is_state(c, name) {
+            "state variable"
+        } else if names_a_function(c, name) {
+            "function"
+        } else if names_an_event(c, name) {
+            "event"
+        } else {
+            continue
+        }
+        said = true
+        emit(mut out, ctx, "shadowing-local", "Local variable shadows a $what",
+            .Low, .High, f.line,
+            "`$name` in `${f.name}` hides the $what of the same name.")
+    }
+    if is_builtin_name(f.name) {
+        emit(mut out, ctx, "shadowing-builtin", "Function shadows a Solidity built-in",
+            .Low, .High, f.line,
+            "`${f.name}` hides the built-in of the same name; calling it does not do what the name suggests.")
+    }
+}
+
+priv fn names_a_function(c: slithered.ast.Contract, name: str) -> bool {
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == name { return true }
+    }
+    false
+}
+
+priv fn names_an_event(c: slithered.ast.Contract, name: str) -> bool {
+    for i in 0..c.events.len() {
+        let e: str = c.events[i]
+        if e == name { return true }
+    }
+    false
+}
+
+const BUILTINS: [str; 24] = [
+    "now", "msg", "block", "tx", "this", "super", "require", "assert", "revert", "selfdestruct",
+    "suicide", "keccak256", "sha3", "sha256", "ripemd160", "ecrecover", "addmod", "mulmod",
+    "gasleft", "blockhash", "abi", "type", "balance", "send",
+]
+
+priv fn is_builtin_name(name: str) -> bool {
+    for i in 0..BUILTINS.len() {
+        let w: str = BUILTINS[i]
+        if name == w { return true }
+    }
+    false
+}
+
+/// A contract that redeclares a name one of its bases already declares.
+priv fn check_shadowed_state(
+    u: slithered.ast.Unit,
+    own: slithered.ast.Contract,
+    mut out: Vec<Finding>,
+) {
+    for bi in 0..own.bases.len() {
+        let base_name: str = own.bases[bi]
+        let .Some(base) = slithered.ast.Unit.contract(u, base_name) else { continue }
+        let base_full = slithered.ast.Unit.flattened(u, base)
+        for si in 0..own.state.len() {
+            let v = own.state[si]
+            if v.name == "" { continue }
+            if !is_state(base_full, v.name) { continue }
+            let ctx = Ctx { contract: own.name.clone(), element: v.name.clone() }
+            emit(mut out, ctx, "shadowing-state", "State variable shadows one from a base contract",
+                .High, .High, v.line,
+                "`${own.name}.${v.name}` hides `$base_name.${v.name}`; the base's functions keep using their own copy, which this contract never writes.")
+        }
+    }
+}
+
+/// Internal or private functions nothing calls.
+priv fn check_dead_code(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    mut out: Vec<Finding>,
+) {
+    // A library or an abstract contract exists to be used from elsewhere, and this tool reads
+    // one file at a time, so "nothing calls it here" proves nothing about those.
+    let exported = own.kind == "library" || is_abstract(own)
+    for i in 0..own.funcs.len() {
+        let f = own.funcs[i]
+        if f.is_constructor || f.is_modifier || !f.has_body || f.name == "" { continue }
+        if !(f.vis is .Private) && !(f.vis is .Internal) { continue }
+        if exported && f.vis is .Internal { continue }
+        let ctx = Ctx { contract: own.name.clone(), element: f.name.clone() }
+        let called = false
+        for k in 0..flows.len() {
+            if slithered.flow.Flow.calls_name(flows[k], f.name) { called = true }
+        }
+        if !called {
+            emit(mut out, ctx, "dead-code", "Function is never called", .Informational, .High, f.line,
+                "`${f.name}` is ${if f.vis is .Private { "private" } else { "internal" }} and nothing calls it.")
+            continue
+        }
+        // A child that redeclares the name replaces this body everywhere it matters.
+        let shadow = overriding_child(u, own.name, f.name)
+        if shadow != "" {
+            emit(mut out, ctx, "dead-code", "Function is replaced by an override",
+                .Informational, .Medium, f.line,
+                "`${own.name}.${f.name}` is shadowed by `$shadow.${f.name}`, so deployments of `$shadow` never run this body.")
+        }
+    }
+}
+
+/// Events and modifiers that nothing uses, which still cost deployment gas
+/// (crytic/slither#2782).
+priv fn check_unused_declarations(
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    mut out: Vec<Finding>,
+) {
+    if own.kind == "interface" || is_abstract(own) { return }
+    for i in 0..own.events.len() {
+        let name: str = own.events[i]
+        if name == "" { continue }
+        let used = false
+        for k in 0..flows.len() {
+            if emits_event(flows[k], name) { used = true }
+        }
+        if used { continue }
+        let ctx = Ctx { contract: own.name.clone(), element: name.clone() }
+        emit(mut out, ctx, "unused-event", "Event is declared but never emitted",
+            .Informational, .High, own.line,
+            "`$name` is never emitted; removing it shrinks the deployed bytecode.")
+    }
+    for i in 0..own.funcs.len() {
+        let f = own.funcs[i]
+        if !f.is_modifier || f.name == "" { continue }
+        let used = false
+        for k in 0..c.funcs.len() {
+            for mi in 0..c.funcs[k].modifiers.len() {
+                if c.funcs[k].modifiers[mi] == f.name { used = true }
+            }
+        }
+        if used { continue }
+        let ctx = Ctx { contract: own.name.clone(), element: f.name.clone() }
+        emit(mut out, ctx, "unused-modifier", "Modifier is declared but never applied",
+            .Informational, .High, f.line,
+            "`${f.name}` guards nothing; either it was meant to be applied somewhere or it can go.")
+    }
+}
+
+priv fn emits_event(fl: slithered.flow.Flow, name: str) -> bool {
+    for i in 0..fl.emit_names.len() {
+        let e: str = fl.emit_names[i]
+        if e == name { return true }
+    }
+    false
+}
+
+/// Storing or branching on a raw balance, which anyone can push up with `selfdestruct`
+/// (crytic/slither#2778).
+priv fn check_balance_reliance(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !is_state(c, write.name) { continue }
+        if !write.value.contains(".balance") { continue }
+        emit(mut out, ctx, "balance-reliance", "An ether balance is copied into storage",
+            .Medium, .Medium, write.line,
+            "`${write.target}` records `${write.value}`, which anyone can inflate with `selfdestruct` and which goes stale as soon as the balance moves.")
+        return
+    }
+}
+
+const DURATION_WORDS: [str; 6] = ["delay", "period", "duration", "cliff", "window", "timelock"]
+
+/// A duration counted in blocks silently changes meaning when the chain's block time does
+/// (crytic/slither#3109).
+priv fn check_block_duration(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for i in 0..fl.expr_ids.len() {
+        let id = fl.expr_ids[i]
+        if u.exprs[id] is .Binary { op, lhs, rhs } {
+            if !(op is .Add | .Sub) { continue }
+            let text = slithered.ast.Unit.text_of(u, id)
+            if !text.contains("block.number") { continue }
+            if !names_a_duration(text) { continue }
+            emit(mut out, ctx, "block-count-duration", "A duration is counted in blocks",
+                .Informational, .Medium, fl.expr_lines[i],
+                "`$text` fixes a length of time as a number of blocks; if the chain changes its block time the delay silently changes with it. Use `block.timestamp` for wall-clock durations.")
+            return
+        }
+    }
+}
+
+priv fn names_a_duration(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    for i in 0..DURATION_WORDS.len() {
+        let w: str = DURATION_WORDS[i]
+        if lower.contains(w) { return true }
+    }
+    false
+}
+
+/// The name of a contract that inherits from `ancestor` and redeclares `fname`.
+priv fn overriding_child(u: slithered.ast.Unit, ancestor: str, fname: str) -> str {
+    for i in 0..u.contracts.len() {
+        let candidate = u.contracts[i]
+        if candidate.name == ancestor { continue }
+        if !descends_from(u, candidate, ancestor, 0) { continue }
+        for k in 0..candidate.funcs.len() {
+            if candidate.funcs[k].name == fname { return candidate.name.clone() }
+        }
+    }
+    ""
+}
+
+/// Assembly blocks, and `view` functions that contain one.
+priv fn check_assembly(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    // From 0.5 on, `view` with assembly is normal and the compiler no longer mis-dispatches it.
+    let breaks_callers = u.pragma == "" || pragma_minor(u.pragma) < 5
+    for i in 0..fl.assembly_lines.len() {
+        let line = fl.assembly_lines[i]
+        emit(mut out, ctx, "assembly", "Inline assembly", .Informational, .High, line,
+            "`${f.name}` drops into assembly, which skips the compiler's type and overflow checks.")
+        if breaks_callers && (f.mutability is .View | .Pure) {
+            emit(mut out, ctx, "constant-function-asm", "A view function contains assembly",
+                .Medium, .Medium, line,
+                "`${f.name}` is marked view or pure but uses assembly, so the compiler cannot tell whether it writes state; callers of an old compiler can have their call reverted.")
+        }
+    }
+}
+
+const DEPRECATED: [str; 7] = ["throw", "sha3", "suicide", "callcode", "block.blockhash", "msg.gas", "years"]
+
+/// Constructs removed or discouraged in later Solidity versions.
+priv fn check_deprecated(
+    u: slithered.ast.Unit,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    let said: Vec<str> = []
+    for i in 0..fl.reads.len() {
+        let r: str = fl.reads[i]
+        for k in 0..DEPRECATED.len() {
+            let w: str = DEPRECATED[k]
+            if r != w || seen_name(said, w) { continue }
+            said.push(w.clone())
+            emit(mut out, ctx, "deprecated-standards", "Deprecated Solidity construct",
+                .Informational, .High, 0,
+                "`$w` is deprecated and was removed in later compilers; see the Solidity changelog for its replacement.")
+        }
+    }
+    for i in 0..fl.calls.len() {
+        let name: str = fl.calls[i].name
+        for k in 0..DEPRECATED.len() {
+            let w: str = DEPRECATED[k]
+            if name != w || seen_name(said, w) { continue }
+            said.push(w.clone())
+            emit(mut out, ctx, "deprecated-standards", "Deprecated Solidity construct",
+                .Informational, .High, fl.calls[i].line,
+                "`$w` is deprecated and was removed in later compilers; see the Solidity changelog for its replacement.")
+        }
+    }
+}
+
+/// `msg.value` inside a function that cannot receive ether.
+priv fn check_msg_value(
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    if f.mutability is .Payable { return }
+    if f.is_constructor || f.is_modifier { return }
+    if !slithered.flow.Flow.reads_name(fl, "msg.value") { return }
+    emit(mut out, ctx, "msg-value-in-nonpayable", "msg.value in a non-payable function",
+        .Medium, .Medium, f.line,
+        "`${f.name}` reads `msg.value` but cannot receive ether, so the value is always zero.")
+}
+
+/// Writing `array.length` directly, which Solidity 0.4 allowed.
+priv fn check_array_length(
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !write.target.ends_with(".length") { continue }
+        if !is_state(c, write.name) { continue }
+        emit(mut out, ctx, "controlled-array-length", "Array length is assigned directly",
+            .High, .Medium, write.line,
+            "Setting `${write.target}` resizes storage without clearing it, so the array can be made to overlap other slots.")
+    }
+}
+
+/// An uninitialized local storage pointer aliases slot zero. Before 0.5 a struct or array
+/// local with no data location defaulted to `storage`, which is the dangerous case.
+priv fn check_storage_pointer(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    let decls: Vec<u64> = []
+    collect_decls(u, f.body, mut decls, 0)
+    // With no pragma, assume the worst: a location-less struct local only compiles before 0.5.
+    let implicit_storage = u.pragma == "" || pragma_minor(u.pragma) < 5
+    for i in 0..decls.len() {
+        if u.stmts[decls[i]] is .VarDecl { ty, name, init, line } {
+            if init is .Some(_) { continue }
+            let explicit = ty.ends_with(" storage")
+            let implied = implicit_storage && !ty.contains(" memory") && !ty.contains(" calldata")
+                && !is_value_type(ty)
+            if !explicit && !implied { continue }
+            emit(mut out, ctx, "uninitialized-storage", "Uninitialized local storage pointer",
+                .High, .High, line,
+                "`$name` is a storage pointer with no initializer, so it aims at slot 0 and writing through it overwrites the first state variable.")
+        }
+    }
+}
+
+priv fn collect_decls(
+    u: slithered.ast.Unit,
+    body: Vec<u64>,
+    mut decls: Vec<u64>,
+    depth: u64,
+) {
+    if depth > 16 { return }
+    for i in 0..body.len() {
+        match u.stmts[body[i]] {
+            .VarDecl { ty, name, init, line } => decls.push(body[i]),
+            .Block { body: inner, line } => collect_decls(u, inner, mut decls, depth + 1),
+            .Unchecked { body: inner, line } => collect_decls(u, inner, mut decls, depth + 1),
+            .If { cond, then_body, else_body, line } => {
+                collect_decls(u, then_body, mut decls, depth + 1)
+                collect_decls(u, else_body, mut decls, depth + 1)
+            },
+            .For { init, cond, step, body: inner, line } => {
+                collect_decls(u, inner, mut decls, depth + 1)
+            },
+            .While { cond, body: inner, line } => collect_decls(u, inner, mut decls, depth + 1),
+            _ => (),
+        }
+    }
+}
+
+/// Value types sit in memory by default, so they are never storage pointers.
+priv fn is_value_type(ty: str) -> bool {
+    if ty.contains("[") { return false }
+    let heads: [str; 6] = ["uint", "int", "bool", "address", "byte", "mapping"]
+    for i in 0..heads.len() {
+        let w: str = heads[i]
+        if ty.starts_with(w) { return true }
+    }
+    false
+}
+
+/// `abi.encodePacked` with two dynamic arguments lets different inputs hash the same.
+priv fn check_encode_packed(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    let _ = fl.locals.len()
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if call.name != "encodePacked" { continue }
+        let dynamic: u64 = 0
+        for a in 0..call.args.len() {
+            if is_dynamic_arg(u, c, f, fl, call.args[a]) { dynamic += 1 }
+        }
+        if dynamic < 2 { continue }
+        emit(mut out, ctx, "encode-packed-collision", "abi.encodePacked with several dynamic arguments",
+            .High, .Medium, call.line,
+            "`${f.name}` packs $dynamic dynamic values together, so different argument splits produce the same bytes and the same hash.")
+    }
+}
+
+priv fn is_dynamic_arg(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    id: u64,
+) -> bool {
+    if u.exprs[id] is .Text { text } { return true }
+    let name = slithered.ast.Unit.text_of(u, id)
+    let local = slithered.flow.Flow.type_of(fl, name)
+    if local != "" { return is_dynamic_type(local) }
+    for i in 0..c.state.len() {
+        if c.state[i].name == name { return is_dynamic_type(c.state[i].ty) }
+    }
+    false
+}
+
+priv fn is_dynamic_type(ty: str) -> bool {
+    if ty.contains("[") { return true }
+    if ty.starts_with("string") { return true }
+    // `bytes` is dynamic; `bytes32` and friends are not.
+    ty == "bytes" || ty.starts_with("bytes ")
+}
+
+/// A modifier with no `_;` never runs the function it guards.
+priv fn check_modifier_shape(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    if !f.is_modifier || !f.has_body { return }
+    if body_has_placeholder(u, f.body, 0) { return }
+    emit(mut out, ctx, "incorrect-modifier", "Modifier never reaches the function body",
+        .Low, .High, f.line,
+        "`${f.name}` has no `_;`, so every function it guards returns the zero value without running.")
+}
+
+priv fn body_has_placeholder(u: slithered.ast.Unit, body: Vec<u64>, depth: u64) -> bool {
+    if depth > 16 { return true }
+    for i in 0..body.len() {
+        match u.stmts[body[i]] {
+            .Placeholder { line } => return true,
+            .Block { body: inner, line } => {
+                if body_has_placeholder(u, inner, depth + 1) { return true }
+            },
+            .Unchecked { body: inner, line } => {
+                if body_has_placeholder(u, inner, depth + 1) { return true }
+            },
+            .If { cond, then_body, else_body, line } => {
+                if body_has_placeholder(u, then_body, depth + 1) { return true }
+                if body_has_placeholder(u, else_body, depth + 1) { return true }
+            },
+            .For { init, cond, step, body: inner, line } => {
+                if body_has_placeholder(u, inner, depth + 1) { return true }
+            },
+            .While { cond, body: inner, line } => {
+                if body_has_placeholder(u, inner, depth + 1) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// A numeric parameter changed with no event to announce it.
+priv fn check_events_maths(
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed || f.is_constructor || fl.emits > 0 { return }
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !is_state(c, write.name) { continue }
+        if !is_numeric_state(c, write.name) { continue }
+        if !mentions_any_param(f, write.value) { continue }
+        emit(mut out, ctx, "events-maths", "A numeric parameter changes with no event",
+            .Low, .Medium, write.line,
+            "`${f.name}` sets `${write.target}` from its arguments without emitting an event, so integrators cannot track the change.")
+        return
+    }
+}
+
+priv fn is_numeric_state(c: slithered.ast.Contract, name: str) -> bool {
+    for i in 0..c.state.len() {
+        if c.state[i].name != name { continue }
+        let ty: str = c.state[i].ty
+        return ty.starts_with("uint") || ty.starts_with("int")
+    }
+    false
+}
+
+priv fn mentions_any_param(f: slithered.ast.Func, text: str) -> bool {
+    for i in 0..f.params.len() {
+        if mentions_name(text, f.params[i].name) { return true }
+    }
+    false
+}
+
+/// Expression-shaped rules: weak randomness, timestamps, rounding and `== true`.
+priv fn check_expr_patterns(
+    u: slithered.ast.Unit,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    let said_prng = false
+    let said_time = false
+    let said_round: Vec<str> = []
+    for i in 0..fl.expr_ids.len() {
+        let id = fl.expr_ids[i]
+        let line = fl.expr_lines[i]
+        match u.exprs[id] {
+            .Binary { op, lhs, rhs } => {
+                if op is .Mul && (contains_division(u, lhs, 0) || contains_division(u, rhs, 0)) {
+                    let whole = slithered.ast.Unit.text_of(u, id)
+                    if !seen_name(said_round, whole) {
+                        said_round.push(whole.clone())
+                        emit(mut out, ctx, "divide-before-multiply", "Division happens before multiplication",
+                            .Medium, .Medium, line,
+                            "`$whole` truncates before it scales, losing precision.")
+                    }
+                }
+                if op is .Eq | .Ne {
+                    let a = slithered.ast.Unit.text_of(u, lhs)
+                    let b = slithered.ast.Unit.text_of(u, rhs)
+                    if a == "true" || b == "true" || a == "false" || b == "false" {
+                        emit(mut out, ctx, "boolean-equal", "Boolean compared to a literal",
+                            .Informational, .High, line,
+                            "Write the condition directly instead of `${slithered.ast.Unit.text_of(u, id)}`.")
+                    }
+                }
+                if op is .Ge | .Lt {
+                    let other = slithered.ast.Unit.text_of(u, rhs)
+                    if other == "0" {
+                        let always = if op is .Ge { "always true" } else { "always false" }
+                        emit(mut out, ctx, "tautology", "Comparison with zero is $always",
+                            .Medium, .High, line,
+                            "`${slithered.ast.Unit.text_of(u, id)}` is $always for an unsigned value; the check does nothing.")
+                    }
+                }
+                if !said_time && is_timestamp_cmp(u, op, lhs, rhs) {
+                    said_time = true
+                    emit(mut out, ctx, "timestamp", "Comparison depends on block.timestamp",
+                        .Low, .Medium, line,
+                        "Validators can nudge `block.timestamp`, so `${slithered.ast.Unit.text_of(u, id)}` is only approximately ordered.")
+                }
+                if op is .Mod && !said_prng && uses_block_entropy(u, lhs) {
+                    said_prng = true
+                    emit(mut out, ctx, "weak-prng", "Randomness comes from block data", .High, .Medium,
+                        line, "`${slithered.ast.Unit.text_of(u, id)}` is predictable; miners and callers can choose the outcome.")
+                }
+            },
+            .Call { callee, args, .. } => {
+                let name = slithered.ast.Unit.callee_name(u, callee)
+                if is_cast(name) && !said_prng {
+                    for a in 0..args.len() {
+                        if uses_block_entropy(u, args[a]) {
+                            said_prng = true
+                            emit(mut out, ctx, "weak-prng", "Randomness comes from block data",
+                                .High, .Medium, line,
+                                "`${slithered.ast.Unit.text_of(u, id)}` turns block data into a number; anyone can compute it before sending a transaction.")
+                        }
+                    }
+                }
+                if (name == "keccak256" || name == "sha256" || name == "sha3") && !said_prng {
+                    for a in 0..args.len() {
+                        if uses_block_entropy(u, args[a]) {
+                            said_prng = true
+                            emit(mut out, ctx, "weak-prng", "Randomness comes from block data",
+                                .High, .Medium, line,
+                                "Hashing block data is not random; anyone can compute `${slithered.ast.Unit.text_of(u, id)}` before sending a transaction.")
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Equality against a value that a miner, a donation or a `selfdestruct` can move.
+priv fn check_dangerous_equality(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    // crytic/slither#3041 argues a side-effect-free helper has nothing to grief, because the
+    // exploit is blocking a state transition. Rather than drop the finding, report it with
+    // lower confidence: a `view` getter can still mislead whoever calls it.
+    let gates_state = !(f.mutability is .View | .Pure)
+    let sureness: Confidence = if gates_state { .Medium } else { .Low }
+    // Names that end up holding a manipulable value, grown one assignment at a time.
+    let tainted: Vec<str> = []
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !manipulable_text(write.value, tainted) { continue }
+        if !seen_name(tainted, write.name) { tainted.push(write.name.clone()) }
+    }
+    let said: Vec<str> = []
+    for i in 0..fl.expr_ids.len() {
+        let id = fl.expr_ids[i]
+        if u.exprs[id] is .Binary { op, lhs, rhs } {
+            if !(op is .Eq | .Ne) { continue }
+            let a = slithered.ast.Unit.text_of(u, lhs)
+            let b = slithered.ast.Unit.text_of(u, rhs)
+            if a == "true" || b == "true" || a == "false" || b == "false" { continue }
+            if !manipulable_text(a, tainted) && !manipulable_text(b, tainted) { continue }
+            let whole = slithered.ast.Unit.text_of(u, id)
+            if seen_name(said, whole) { continue }
+            said.push(whole.clone())
+            let tail = if gates_state {
+                "so the branch can be made unreachable"
+            } else {
+                "so callers of this view can be told the wrong thing; nothing in this function gates a state change on it"
+            }
+            emit(mut out, ctx, "incorrect-equality", "Strict equality on a manipulable value",
+                .Medium, sureness, fl.expr_lines[i],
+                "`$whole` compares a value that a donation, a `selfdestruct` or a validator can nudge, $tail.")
+        }
+    }
+}
+
+const MANIPULABLE: [str; 6] = [
+    ".balance", "block.timestamp", "block.number", "blockhash", "block.difficulty", "now",
+]
+
+priv fn manipulable_text(text: str, tainted: Vec<str>) -> bool {
+    for i in 0..MANIPULABLE.len() {
+        let w: str = MANIPULABLE[i]
+        if text.contains(w) { return true }
+    }
+    for i in 0..tainted.len() {
+        let name: str = tainted[i]
+        if name != "" && mentions_name(text, name) { return true }
+    }
+    false
+}
+
+/// A division nested anywhere inside an arithmetic subtree.
+priv fn contains_division(u: slithered.ast.Unit, id: u64, depth: u64) -> bool {
+    if depth > 12 { return false }
+    match u.exprs[id] {
+        .Binary { op, lhs, rhs } => {
+            if op is .Div { return true }
+            if !(op is .Add | .Sub | .Mul | .Mod) { return false }
+            contains_division(u, lhs, depth + 1) || contains_division(u, rhs, depth + 1)
+        },
+        .Unary { op, rhs } => contains_division(u, rhs, depth + 1),
+        .Group { items } => {
+            for i in 0..items.len() {
+                if contains_division(u, items[i], depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn is_timestamp_cmp(
+    u: slithered.ast.Unit,
+    op: slithered.ast.Op,
+    lhs: u64,
+    rhs: u64,
+) -> bool {
+    if !(op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne) { return false }
+    mentions_time(u, lhs) || mentions_time(u, rhs)
+}
+
+priv fn mentions_time(u: slithered.ast.Unit, id: u64) -> bool {
+    let text = slithered.ast.Unit.text_of(u, id)
+    text.contains("block.timestamp") || text.contains("now")
+}
+
+const ENTROPY: [str; 6] = [
+    "block.timestamp", "blockhash", "block.difficulty", "block.number", "block.prevrandao", "now",
+]
+
+const CAST_NAMES: [str; 8] = ["uint", "uint256", "uint64", "uint32", "uint8", "int", "int256", "bytes32"]
+
+priv fn is_cast(name: str) -> bool {
+    for i in 0..CAST_NAMES.len() {
+        let w: str = CAST_NAMES[i]
+        if name == w { return true }
+    }
+    false
+}
+
+priv fn uses_block_entropy(u: slithered.ast.Unit, id: u64) -> bool {
+    let text = slithered.ast.Unit.text_of(u, id)
+    for i in 0..ENTROPY.len() {
+        let w: str = ENTROPY[i]
+        if text.contains(w) { return true }
+    }
+    false
+}
+
+/// Exposed functions that change privileged state without a guard or an event.
+priv fn check_access_gap(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    guarded: bool,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed || f.is_constructor { return }
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !is_state(c, write.name) { continue }
+        if !is_privileged_name(write.name) { continue }
+        if !guarded {
+            emit(mut out, ctx, "unprotected-critical-write", "Privileged state is written with no access control",
+                .High, .Medium, write.line,
+                "Anyone can call `${f.name}` and set `${write.target}`.")
+            return
+        }
+        if fl.emits == 0 {
+            emit(mut out, ctx, "events-access", "Privileged change emits no event",
+                .Low, .Medium, write.line,
+                "`${f.name}` changes `${write.target}` without an event, so off-chain monitors cannot see it.")
+            return
+        }
+    }
+}
+
+const SIGNATURE_CHECKS: [str; 6] = [
+    "ecrecover", "recover", "tryRecover", "isValidSignature", "_validateOffer", "checkSignature",
+]
+
+/// A verified signature makes the `from` address the signer's choice, not the caller's
+/// (crytic/slither#3055).
+priv fn checks_a_signature(fl: slithered.flow.Flow) -> bool {
+    for i in 0..fl.calls.len() {
+        let name: str = fl.calls[i].name
+        for k in 0..SIGNATURE_CHECKS.len() {
+            let w: str = SIGNATURE_CHECKS[k]
+            if name == w { return true }
+        }
+        if name.starts_with("_validate") || name.contains("Signature") { return true }
+    }
+    false
+}
+
+const PRIVILEGED: [str; 9] = [
+    "owner", "admin", "governance", "operator", "treasury", "implementation", "paused", "oracle", "fee",
+]
+
+priv fn is_privileged_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..PRIVILEGED.len() {
+        let w: str = PRIVILEGED[i]
+        if lower.contains(w) { return true }
+    }
+    false
+}
+
+// --------------------------------------------------------------- predicates
+
+/// Public, external, or (pre-0.5) unmarked functions are callable from outside.
+pub fn is_exposed(f: slithered.ast.Func) -> bool {
+    match f.vis {
+        .Public => true,
+        .External => true,
+        .Default => !f.is_modifier,
+        _ => false,
+    }
+}
+
+pub fn is_state(c: slithered.ast.Contract, name: str) -> bool {
+    for i in 0..c.state.len() {
+        if c.state[i].name == name { return true }
+    }
+    false
+}
+
+priv fn has_modifier_like(f: slithered.ast.Func, needle: str) -> bool {
+    for i in 0..f.modifiers.len() {
+        if std.text.ascii_lower_str(f.modifiers[i]).contains(needle) { return true }
+    }
+    false
+}
+
+const GUARD_WORDS: [str; 6] = ["only", "auth", "restricted", "admin", "owner", "role"]
+
+/// A modifier that reads like a guard, or a sender check in the body.
+pub fn has_access_control(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+) -> bool {
+    for i in 0..GUARD_WORDS.len() {
+        let w: str = GUARD_WORDS[i]
+        if has_modifier_like(f, w) { return true }
+    }
+    for i in 0..fl.checks.len() {
+        if is_sender_check(u, fl.checks[i]) { return true }
+    }
+    for i in 0..fl.expr_ids.len() {
+        if is_sender_check(u, fl.expr_ids[i]) { return true }
+    }
+    false
+}
+
+priv fn is_sender_check(u: slithered.ast.Unit, id: u64) -> bool {
+    if u.exprs[id] is .Binary { op, lhs, rhs } {
+        if op is .Eq | .Ne {
+            let a = slithered.ast.Unit.text_of(u, lhs)
+            let b = slithered.ast.Unit.text_of(u, rhs)
+            if a == "msg.sender" || b == "msg.sender" { return true }
+        }
+    }
+    false
+}
+
+/// A name is parameter-derived when its root is one of the function's parameters.
+priv fn param_derived(f: slithered.ast.Func, text: str) -> bool {
+    if text == "" { return false }
+    let cut = text.find(".") ?? text.len()
+    let stop = text.find("[") ?? cut
+    let root: view str = text[0..std.num.min(cut, stop)]
+    for i in 0..f.params.len() {
+        if f.params[i].name == root { return true }
+    }
+    false
+}
+
+// ------------------------------------------------------------------- naming
+
+const HARNESS_PREFIXES: [str; 5] = ["echidna_", "invariant_", "check_", "prove_", "test_"]
+
+/// Property and check functions follow the fuzzer's naming, not Solidity's.
+priv fn is_harness_name(name: str) -> bool {
+    for i in 0..HARNESS_PREFIXES.len() {
+        let w: str = HARNESS_PREFIXES[i]
+        if name.starts_with(w) { return true }
+    }
+    false
+}
+
+priv fn is_cap_words(s: str) -> bool {
+    if s.is_empty() { return true }
+    let c: u8 = s.byte(0)
+    c >= 'A' && c <= 'Z'
+}
+
+priv fn is_mixed_case(s: str) -> bool {
+    if s.is_empty() { return true }
+    let c: u8 = s.byte(0)
+    if !(c >= 'a' && c <= 'z') && c != '_' { return false }
+    !s.contains("_") || s.starts_with("_")
+}
+
+priv fn is_upper_snake(s: str) -> bool {
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' { return false }
+    }
+    true
+}

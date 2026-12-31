@@ -1,0 +1,173 @@
+namespace slithered.parse
+
+priv const SAMPLE: str = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.7.6;
+
+contract Bank is Ownable {
+    mapping(address => uint256) public balances;
+    address public owner;
+    uint256 private total;
+    uint256 public constant FEE = 3;
+
+    event Withdrawn(address indexed who, uint256 amount);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "not owner");
+        _;
+    }
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    function deposit() public payable {
+        balances[msg.sender] += msg.value;
+        total += msg.value;
+    }
+
+    function withdraw(uint256 amount) public {
+        require(balances[msg.sender] >= amount);
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        balances[msg.sender] -= amount;
+        total -= amount;
+        emit Withdrawn(msg.sender, amount);
+    }
+
+    function sweep(address payable to) external onlyOwner {
+        for (uint256 i = 0; i < 3; i++) {
+            to.transfer(1 ether);
+        }
+    }
+
+    function fee(uint256 amount) public pure returns (uint256) {
+        return amount * FEE / 100;
+    }
+}
+"""
+
+test "parse reads the contract shape" {
+    let u = file("Bank.sol", SAMPLE)
+    assert u.pragma == "solidity^0.7.6"
+    assert u.contracts.len() == 1
+    let c = u.contracts[0]
+    assert c.name == "Bank"
+    assert c.kind == "contract"
+    assert c.bases.len() == 1
+    assert c.bases[0] == "Ownable"
+    assert c.events.len() == 1
+    assert c.events[0] == "Withdrawn"
+}
+
+test "parse reads state variables" {
+    let u = file("Bank.sol", SAMPLE)
+    let c = u.contracts[0]
+    assert c.state.len() == 4
+    assert c.state[0].name == "balances"
+    assert c.state[0].ty == "mapping(address=>uint256)"
+    assert c.state[0].vis is .Public
+    assert c.state[2].name == "total"
+    assert c.state[2].vis is .Private
+    assert c.state[3].is_constant
+}
+
+test "parse reads functions with visibility and mutability" {
+    let u = file("Bank.sol", SAMPLE)
+    let c = u.contracts[0]
+    assert c.funcs.len() == 6
+    assert c.funcs[0].name == "onlyOwner"
+    assert c.funcs[0].is_modifier
+    assert c.funcs[1].is_constructor
+    assert c.funcs[2].name == "deposit"
+    assert c.funcs[2].mutability is .Payable
+    assert c.funcs[2].vis is .Public
+    assert c.funcs[4].name == "sweep"
+    assert c.funcs[4].vis is .External
+    assert c.funcs[4].modifiers.len() == 1
+    assert c.funcs[4].modifiers[0] == "onlyOwner"
+    assert c.funcs[5].mutability is .Pure
+    assert c.funcs[5].returns.len() == 1
+    assert c.funcs[5].returns[0].ty == "uint256"
+}
+
+test "parse reads statements inside a function" {
+    let u = file("Bank.sol", SAMPLE)
+    let w = u.contracts[0].funcs[3]
+    assert w.name == "withdraw"
+    assert w.params.len() == 1
+    assert w.params[0].ty == "uint256"
+    assert w.params[0].name == "amount"
+    assert w.body.len() == 5
+    assert u.stmts[w.body[0]] is .Eval { .. }
+    assert u.stmts[w.body[1]] is .VarDecl { .. }
+    assert u.stmts[w.body[4]] is .Emit { .. }
+}
+
+test "parse keeps the low-level call and its options" {
+    let u = file("Bank.sol", SAMPLE)
+    let w = u.contracts[0].funcs[3]
+    let assert .VarDecl { ty, name, init, line } = u.stmts[w.body[1]]
+    assert name == "ok"
+    let assert .Some(call_id) = init
+    let assert .Call { callee, args, opts, .. } = u.exprs[call_id]
+    assert opts.len() == 1
+    assert opts[0] == "value"
+    assert slithered.ast.Unit.callee_name(u, callee) == "call"
+    assert slithered.ast.Unit.callee_base(u, callee) == "msg.sender"
+}
+
+test "parse builds for loops and scales ether literals" {
+    let u = file("Bank.sol", SAMPLE)
+    let s = u.contracts[0].funcs[4]
+    let assert .For { init, cond, step, body, line } = u.stmts[s.body[0]]
+    assert init is .Some(_)
+    assert cond is .Some(_)
+    assert step is .Some(_)
+    assert body.len() == 1
+    let text = slithered.ast.Unit.text_of(u, cond ?? 0)
+    assert text == "i < 3"
+}
+
+test "parse handles require and arithmetic precedence" {
+    let u = file("t.sol", "contract T { function f(uint a) public { require(a + 2 * 3 > 7); } }")
+    let assert .Eval { expr, line } = u.stmts[u.contracts[0].funcs[0].body[0]]
+    let assert .Call { callee, args, .. } = u.exprs[expr]
+    assert slithered.ast.Unit.callee_name(u, callee) == "require"
+    assert slithered.ast.Unit.text_of(u, args[0]) == "a + 2 * 3 > 7"
+}
+
+test "parse normalizes solidity 0.4 call.value syntax" {
+    let u = file("old.sol", """
+pragma solidity ^0.4.15;
+contract Old {
+    mapping(address => uint) balances;
+    function withdraw(uint amount) public {
+        require(balances[msg.sender] >= amount);
+        require(msg.sender.call.value(amount)());
+        balances[msg.sender] -= amount;
+    }
+}
+""")
+    let f = u.contracts[0].funcs[0]
+    let fl = slithered.flow.Flow.of(u, f)
+    let seen = false
+    for i in 0..fl.calls.len() {
+        let call = fl.calls[i]
+        if call.name == "call" {
+            seen = true
+            assert call.with_value
+            assert call.base == "msg.sender"
+            assert slithered.flow.Call.sends_value(call)
+            assert !slithered.flow.Call.gas_capped(call)
+        }
+    }
+    assert seen
+}
+
+test "parse keeps gas and value modifiers together" {
+    let u = file("old.sol", "contract Old { function f(address to) public { to.call.gas(50000).value(1 ether)(\"\"); } }")
+    let fl = slithered.flow.Flow.of(u, u.contracts[0].funcs[0])
+    assert fl.calls.len() == 1
+    assert fl.calls[0].name == "call"
+    assert fl.calls[0].with_value
+}
