@@ -7,6 +7,7 @@ pub struct Parser {
     priv exprs: Vec<slithered.ast.Expr>
     priv stmts: Vec<slithered.ast.Stmt>
     priv notes: Vec<str>
+    priv library_types: Vec<str>
 }
 
 priv fn is_at(p: Parser, s: str) -> bool { p.toks[p.at].text == s }
@@ -93,6 +94,32 @@ priv fn is_location(s: str) -> bool {
     for i in 0..LOCATIONS.len() {
         let w: str = LOCATIONS[i]
         if s == w { return true }
+    }
+    false
+}
+
+/// `using L for T;` and `using {f, g} for T global;` both attach library functions to `T`.
+priv fn note_using(mut p: Parser) {
+    loop () {
+        if done(p) || is_at(p, ";") { break }
+        if is_at(p, "for") {
+            bump(mut p)
+            if kind_at(p) is .Ident {
+                let target = take(mut p)
+                if target != "" && !has_type(p, target) { p.library_types.push(target) }
+            }
+            continue()
+        }
+        bump(mut p)
+        continue()
+    }
+    let _ = eat(mut p, ";")
+}
+
+priv fn has_type(p: Parser, name: str) -> bool {
+    for i in 0..p.library_types.len() {
+        let t: str = p.library_types[i]
+        if t == name { return true }
     }
     false
 }
@@ -766,6 +793,18 @@ priv fn parse_simple_stmt(mut p: Parser, line: u64) -> u64 {
         .Some(.Mul)
     } else if is_at(p, "/=") {
         .Some(.Div)
+    } else if is_at(p, "%=") {
+        .Some(.Mod)
+    } else if is_at(p, "|=") {
+        .Some(.BitOr)
+    } else if is_at(p, "&=") {
+        .Some(.BitAnd)
+    } else if is_at(p, "^=") {
+        .Some(.BitXor)
+    } else if is_at(p, "<<=") {
+        .Some(.Shl)
+    } else if is_at(p, ">>=") {
+        .Some(.Shr)
     } else {
         .None
     }
@@ -1083,7 +1122,12 @@ priv fn parse_contract(mut p: Parser, kind: str, line: u64) -> slithered.ast.Con
             skip_to_semi(mut p)
             continue()
         }
-        if word == "error" || word == "using" {
+        if word == "using" {
+            bump(mut p)
+            note_using(mut p)
+            continue()
+        }
+        if word == "error" {
             bump(mut p)
             skip_to_semi(mut p)
             continue()
@@ -1121,7 +1165,14 @@ priv fn parse_contract(mut p: Parser, kind: str, line: u64) -> slithered.ast.Con
 
 /// Parses one Solidity file into a `Unit`.
 pub fn file(path: str, src: str) -> slithered.ast.Unit {
-    let p = Parser { toks: slithered.lex.scan(src), at: 0, exprs: [], stmts: [], notes: [] }
+    let p = Parser {
+        toks: slithered.lex.scan(src),
+        at: 0,
+        exprs: [],
+        stmts: [],
+        notes: [],
+        library_types: [],
+    }
     let contracts: Vec<slithered.ast.Contract> = []
     let pragma = ""
     let pragma_line: u64 = 0
@@ -1147,6 +1198,11 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         if word == "import" {
             bump(mut p)
             skip_to_semi(mut p)
+            continue()
+        }
+        if word == "using" {
+            bump(mut p)
+            note_using(mut p)
             continue()
         }
         if word == "contract" || word == "library" || word == "interface" {
@@ -1194,5 +1250,6 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         exprs: std.mem.take(mut p.exprs),
         stmts: std.mem.take(mut p.stmts),
         notes: std.mem.take(mut p.notes),
+        library_types: std.mem.take(mut p.library_types),
     }
 }

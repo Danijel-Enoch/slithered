@@ -133,6 +133,9 @@ pub struct Unit {
     pub exprs: Vec<Expr>
     pub stmts: Vec<Stmt>
     pub notes: Vec<str>
+    /// Types with library functions attached by a `using L for T` directive. A method call on
+    /// one of these runs in this contract's own context.
+    pub library_types: Vec<str>
 }
 
 /// Reads one statement out of a unit's arena.

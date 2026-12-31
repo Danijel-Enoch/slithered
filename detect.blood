@@ -272,6 +272,10 @@ priv fn check_state_vars(
             }
             if slithered.flow.Flow.reads_name(flows[fi], v.name) { read = true }
         }
+        if !written && mutated_through_a_call(c, flows, v.name, v.ty) {
+            written = true
+            written_outside_ctor = true
+        }
         if !written && written_by_descendant(u, own.name, ci, fulls, all_flows, v.name) {
             written = true
             written_outside_ctor = true
@@ -340,6 +344,45 @@ pub fn has_unresolved_base(u: slithered.ast.Unit, c: slithered.ast.Contract) -> 
         if slithered.ast.Unit.contract(u, c.bases[i]) is .None { return true }
     }
     false
+}
+
+/// Storage is also changed by calling a method on it: `arr.push(x)`, and the `using X for Y`
+/// form that Uniswap and Aave lean on -- `ticks.update(...)`, `_executionId.tstore(v)`. None of
+/// those are assignments, so nothing records a write, and the slot looks untouched.
+priv fn mutated_through_a_call(
+    c: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    name: str,
+    ty: str,
+) -> bool {
+    let container = is_storage_container(ty)
+    for i in 0..flows.len() {
+        let fl = flows[i]
+        for k in 0..fl.calls.len() {
+            let call = fl.calls[k]
+            if call.base == "" { continue }
+            if root_of_path(call.base) != name { continue }
+            // `push` and `pop` change an array whatever its element type.
+            if call.name == "push" || call.name == "pop" { return true }
+            if container { return true }
+        }
+    }
+    false
+}
+
+/// A type whose value lives in storage and is edited in place, rather than reassigned.
+priv fn is_storage_container(ty: str) -> bool {
+    if ty.starts_with("mapping") { return true }
+    if ty.contains("[") { return true }
+    // A qualified type such as `Pool.State` or `TransientSlot.TBytes32` is a library-backed
+    // struct; a bare `IERC20` is an address and a call on it leaves the contract.
+    word_head(ty).contains(".")
+}
+
+priv fn root_of_path(s: str) -> str {
+    let dot = s.find(".") ?? s.len()
+    let bracket = s.find("[") ?? s.len()
+    s[0..std.num.min(dot, bracket)].clone()
 }
 
 /// A contract with an unimplemented function cannot be deployed on its own.
@@ -552,7 +595,7 @@ priv fn check_reentrancy(
     ctx: Ctx,
     mut out: Vec<Finding>,
 ) {
-    if has_modifier_like(f, "nonreentrant") { return }
+    if has_modifier_like(f, "nonreentrant") || reentrancy_locked(u, c, f, fl) { return }
     let said_dangerous = false
     let said_benign = false
     let said_events = false
@@ -654,19 +697,38 @@ pub fn leaves_contract(
     call: slithered.flow.Call,
 ) -> bool {
     if !slithered.flow.Call.is_external(call) { return false }
-    if slithered.flow.is_lowlevel(call.name) { return true }
     if call.base == "" { return false }
+    // `transfer` names both an address member and a very common library function, so the
+    // receiver's type has to be settled first.
+    let bare = !call.base.contains("(") && !call.base.contains("[") && !call.base.contains(".")
+    if bare {
+        let declared0 = slithered.flow.Flow.type_of(fl, call.base)
+        let ty0 = if declared0 != "" { declared0 } else { state_type(c, call.base) }
+        if ty0 != "" && attached_library(u, ty0) { return false }
+    }
+    if slithered.flow.is_lowlevel(call.name) { return true }
     // A receiver built from an expression (`IERC20(x).transfer(...)`) is an address.
     if call.base.contains("(") || call.base.contains("[") || call.base.contains(".") {
         return true
     }
     // A bare receiver that is a variable holds an address; one that is not is a type name.
-    if slithered.flow.Flow.type_of(fl, call.base) != "" { return true }
+    let declared = slithered.flow.Flow.type_of(fl, call.base)
+    if declared != "" { return true }
     if is_state(c, call.base) { return true }
     if names_a_library(u, call.base) { return false }
     // An unknown capitalised bare name is a library or a contract used statically.
     let first: u8 = call.base.byte(0)
     !(first >= 'A' && first <= 'Z')
+}
+
+/// True when the file attaches library functions to this type with `using L for T`.
+pub fn attached_library(u: slithered.ast.Unit, ty: str) -> bool {
+    let head = word_head(ty)
+    for i in 0..u.library_types.len() {
+        let t: str = u.library_types[i]
+        if t == head { return true }
+    }
+    false
 }
 
 priv fn names_a_library(u: slithered.ast.Unit, name: str) -> bool {
@@ -675,10 +737,94 @@ priv fn names_a_library(u: slithered.ast.Unit, name: str) -> bool {
     false
 }
 
+/// A modifier that reads a state flag and writes it before handing over is a reentrancy lock,
+/// whatever it is called. Uniswap v3 spells it `lock`.
+priv fn reentrancy_locked(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+) -> bool {
+    // Written inline rather than as a modifier: Uniswap v3's `swap` requires `slot0.unlocked`
+    // and clears it itself before calling out.
+    for k in 0..fl.checks.len() {
+        let guard_text = slithered.ast.Unit.text_of(u, fl.checks[k])
+        if !std.text.ascii_lower_str(guard_text).contains("lock") { continue }
+        for w in 0..fl.writes.len() {
+            let flag = fl.writes[w].target
+            if std.text.ascii_lower_str(flag).contains("lock")
+                && is_state(c, fl.writes[w].name) {
+                return true
+            }
+        }
+    }
+    for i in 0..f.modifiers.len() {
+        let name: str = f.modifiers[i]
+        if std.text.ascii_lower_str(name).contains("lock") { return true }
+        let .Some(mi) = slithered.summary.index_of(c, name) else { continue }
+        let m = c.funcs[mi]
+        if !m.is_modifier || !m.has_body { continue }
+        let inner = slithered.flow.Flow.of(u, m)
+        for k in 0..inner.checks.len() {
+            let guard_text = slithered.ast.Unit.text_of(u, inner.checks[k])
+            for w in 0..inner.writes.len() {
+                let flag: str = inner.writes[w].name
+                if is_state(c, flag) && mentions_name(guard_text, flag) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A `require` that the slot is still empty is how an initializer guards itself.
+priv fn initialization_gated(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+) -> bool {
+    for i in 0..fl.checks.len() {
+        let id = fl.checks[i]
+        let lowered = std.text.ascii_lower_str(slithered.ast.Unit.text_of(u, id))
+        if lowered.contains("initial") || lowered.contains("version") { return true }
+        if u.exprs[id] is .Binary { op, lhs, rhs } {
+            if !(op is .Eq | .Ne) { continue }
+            let right = slithered.ast.Unit.text_of(u, rhs)
+            if right != "0" && right != "address(0)" { continue }
+            // Either a slot read directly, or through an accessor as proxies do:
+            // `require(_implementation() == address(0))`.
+            return true
+        }
+    }
+    false
+}
+
 priv fn seen_name(seen: Vec<str>, name: str) -> bool {
     for i in 0..seen.len() {
         let s: str = seen[i]
         if s == name { return true }
+    }
+    false
+}
+
+/// True when the value is looked up in a state mapping before being used. Seaport checks
+/// `_allowedSeaport[params.seaportContracts[i]]` before forwarding ether to it, which makes the
+/// destination the contract's choice rather than the caller's.
+pub fn allowlisted(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    value: str,
+) -> bool {
+    if value == "" { return false }
+    let root = root_of_path(value)
+    if root == "" { return false }
+    for i in 0..fl.expr_ids.len() {
+        if u.exprs[fl.expr_ids[i]] is .Index { base, key } {
+            let holder = root_of_path(slithered.ast.Unit.text_of(u, base))
+            if !is_state(c, holder) { continue }
+            if !is_storage_container(state_type(c, holder)) { continue }
+            if mentions_name(slithered.ast.Unit.text_of(u, key), root) { return true }
+        }
     }
     false
 }
@@ -731,7 +877,8 @@ priv fn check_calls(
             // Only a target the caller can steer is the vulnerability; `low-level-calls`
             // already records every delegatecall for inventory.
             let bits = receiver_taint(u, env, call.callee)
-            if exposed && slithered.taint.has(bits, slithered.taint.CALLER_CHOSEN) {
+            if exposed && !guarded && !f.is_constructor && !initialization_gated(u, c, fl)
+                && slithered.taint.has(bits, slithered.taint.CALLER_CHOSEN) {
                 emit(mut out, ctx, "controlled-delegatecall", "Delegatecall to an address the caller picks",
                     .High, .High, call.line,
                     "`$target` runs foreign code against this contract's storage, and its target comes from ${slithered.taint.show(bits)}.")
@@ -740,13 +887,14 @@ priv fn check_calls(
         if (call.name == "transfer" || call.name == "transferFrom")
             && call.args.len() >= 2
             && !call.result_used
-            && slithered.flow.Call.is_external(call)
-            && !holds_nft(c, f, fl, call.base) {
+            && leaves_contract(u, c, fl, call)
+            && !holds_nft(u, c, f, fl, call.base) {
             emit(mut out, ctx, "unchecked-transfer", "Return value of an ERC-20 transfer is ignored",
                 .High, .Medium, call.line,
                 "`$target` returns a bool that some tokens use to report failure instead of reverting.")
         }
-        if call.name == "transferFrom" && call.args.len() >= 3 && exposed && !guarded {
+        if call.name == "transferFrom" && call.args.len() >= 3 && exposed && !guarded
+            && leaves_contract(u, c, fl, call) {
             let from = slithered.ast.Unit.text_of(u, call.args[0])
             let from_bits = slithered.taint.Env.taint(env, u, call.args[0])
             if slithered.taint.has(from_bits, slithered.taint.CALLER_CHOSEN)
@@ -766,7 +914,8 @@ priv fn check_calls(
         }
         if slithered.flow.Call.sends_value(call) && exposed && !guarded {
             let bits = receiver_taint(u, env, call.callee)
-            if slithered.taint.has(bits, slithered.taint.CALLER_CHOSEN) {
+            if slithered.taint.has(bits, slithered.taint.CALLER_CHOSEN)
+                && !allowlisted(u, c, fl, call.base) {
                 emit(mut out, ctx, "arbitrary-send-eth", "Ether is sent to a caller-chosen address",
                     .High, .Medium, call.line,
                     "`$target` sends ether to an address that comes from ${slithered.taint.show(bits)}, and nothing in `${f.name}` checks who is calling.")
@@ -814,6 +963,7 @@ priv fn check_ignored_results(
 
 /// ERC-721 and ERC-1155 transfers return nothing, so there is no value to check.
 priv fn holds_nft(
+    u: slithered.ast.Unit,
     c: slithered.ast.Contract,
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
@@ -822,9 +972,21 @@ priv fn holds_nft(
     if base == "" { return true }
     let ty = slithered.flow.Flow.type_of(fl, base)
     let declared = if ty != "" { ty } else { state_type(c, base) }
-    if declared == "" { return false }
-    declared.contains("721") || declared.contains("1155")
+    if declared != "" { return is_nft_type(declared) }
+    // Held behind an accessor: `token().transferFrom(...)`, so read the accessor's return type.
+    if base.ends_with("()") {
+        let name: view str = base[0..base.len() - 2]
+        for i in 0..c.funcs.len() {
+            let g = c.funcs[i]
+            if g.name != name || g.returns.len() == 0 { continue }
+            return is_nft_type(g.returns[0].ty)
+        }
+    }
+    // An ERC-721 or ERC-1155 contract transferring its own token has no return value either.
+    is_nft_type(c.name)
 }
+
+priv fn is_nft_type(ty: str) -> bool { ty.contains("721") || ty.contains("1155") }
 
 priv fn state_type(c: slithered.ast.Contract, name: str) -> str {
     for i in 0..c.state.len() {
@@ -1447,6 +1609,7 @@ priv fn check_read_only_reentrancy(
         if i >= flows.len() { break }
         if c.funcs[i].mutability is .View | .Pure { continue }
         let fl = flows[i]
+        if reentrancy_locked(u, c, c.funcs[i], fl) { continue }
         for k in 0..fl.calls.len() {
             let call = fl.calls[k]
             let inner = slithered.summary.for_call(c, summaries, call)
@@ -1467,7 +1630,7 @@ priv fn check_read_only_reentrancy(
         let f = own.funcs[i]
         if !(f.mutability is .View | .Pure) { continue }
         if !is_exposed(f) { continue }
-        if has_modifier_like(f, "nonreentrant") { continue }
+        if has_modifier_like(f, "nonreentrant") || reentrancy_locked(u, c, f, flows[i]) { continue }
         for s in 0..stale.len() {
             let name: str = stale[s]
             if !slithered.flow.Flow.reads_name(flows[i], name) { continue }
@@ -1515,8 +1678,8 @@ priv fn check_cross_function_reentrancy(
         if i >= flows.len() { break }
         let f = own.funcs[i]
         if !is_exposed(f) || f.is_modifier { continue }
-        if has_modifier_like(f, "nonreentrant") { continue }
         let fl = flows[i]
+        if has_modifier_like(f, "nonreentrant") || reentrancy_locked(u, c, f, fl) { continue }
         for k in 0..fl.calls.len() {
             let call = fl.calls[k]
             let inner = slithered.summary.for_call(c, summaries, call)
@@ -1579,12 +1742,8 @@ priv fn check_initializer(
     if guarded || has_modifier_like(f, "initializer") || has_modifier_like(f, "reinitializer") {
         return
     }
-    // A hand-rolled `require(!initialized)` guard counts too.
-    for i in 0..fl.checks.len() {
-        let text = slithered.ast.Unit.text_of(u, fl.checks[i])
-        let lower_check = std.text.ascii_lower_str(text)
-        if lower_check.contains("initial") || lower_check.contains("version") { return }
-    }
+    // A hand-rolled guard counts too, whether it is a flag or a check that the slot is empty.
+    if initialization_gated(u, c, fl) { return }
     let sets_state = false
     for w in 0..fl.writes.len() {
         if is_state(c, fl.writes[w].name) { sets_state = true }
@@ -1687,9 +1846,9 @@ priv fn check_oracle_use(
                     "`${f.name}` takes the answer from `latestRoundData()` without reading `updatedAt` or `answeredInRound`, so a feed that stopped updating still reads as live.")
             }
         }
-        if call.name == "latestAnswer" {
+        if call.name == "latestAnswer" && !only_sanity_checked(u, fl, call.line) {
             emit(mut out, ctx, "unchecked-oracle-staleness", "Deprecated oracle call with no freshness data",
-                .High, .High, call.line,
+                .High, .Medium, call.line,
                 "`latestAnswer()` carries no timestamp at all, so staleness cannot be checked; use `latestRoundData()`.")
         }
         // A spot reserve ratio is a price anyone with capital can move for one block.
@@ -1699,6 +1858,25 @@ priv fn check_oracle_use(
                 "`${call.name}()` reports the pool's state right now, so a flash loan can set it for the length of one transaction; read a time-weighted or off-chain price instead.")
         }
     }
+}
+
+/// True when the only use of the call on this line is inside a `require`: checking that a feed
+/// answers at all when it is configured is not the same as pricing with it.
+priv fn only_sanity_checked(
+    u: slithered.ast.Unit,
+    fl: slithered.flow.Flow,
+    line: u64,
+) -> bool {
+    let in_check = false
+    for i in 0..fl.checks.len() {
+        if slithered.ast.Unit.text_of(u, fl.checks[i]).contains("latestAnswer") { in_check = true }
+    }
+    if !in_check { return false }
+    // If it also reaches a write or a return, it is being used as a price after all.
+    for w in 0..fl.writes.len() {
+        if fl.writes[w].value.contains("latestAnswer") { return false }
+    }
+    true
 }
 
 priv fn mentions_in_checks(u: slithered.ast.Unit, fl: slithered.flow.Flow, name: str) -> bool {
@@ -2141,6 +2319,7 @@ priv fn check_encode_packed(
     mut out: Vec<Finding>,
 ) {
     let _ = fl.locals.len()
+    if f.is_constructor { return }
     for k in 0..fl.calls.len() {
         let call = fl.calls[k]
         if call.name != "encodePacked" { continue }
@@ -2184,7 +2363,9 @@ priv fn is_dynamic_arg(
     fl: slithered.flow.Flow,
     id: u64,
 ) -> bool {
-    if u.exprs[id] is .Text { text } { return true }
+    // A literal is fixed at compile time. Building an EIP-712 type string out of a dozen of
+    // them is what `encodePacked` is for, and none of it is attacker-controlled.
+    if u.exprs[id] is .Text { text } { return false }
     let name = slithered.ast.Unit.text_of(u, id)
     let local = slithered.flow.Flow.type_of(fl, name)
     if local != "" { return is_dynamic_type(local) }
@@ -2537,6 +2718,7 @@ priv fn check_access_gap(
             name: fl.writes[w].name.clone(),
             target: fl.writes[w].target.clone(),
             value: fl.writes[w].value.clone(),
+            replaces: fl.writes[w].replaces,
             line: fl.writes[w].line,
             in_loop: fl.writes[w].in_loop,
             order: fl.writes[w].order,
@@ -2551,6 +2733,7 @@ priv fn check_access_gap(
                 name: name.clone(),
                 target: name.clone(),
                 value: "",
+                replaces: true,
                 line: fl.calls[k].line,
                 in_loop: false,
                 order: fl.calls[k].order,
@@ -2566,6 +2749,12 @@ priv fn check_access_gap(
         if !is_privileged_name(write.name) && !is_privileged_name(field_part(write.target)) {
             continue
         }
+        // A setter replaces the value; `protocolFees.token0 += uint128(delta)` accrues into
+        // whatever is already there, which is bookkeeping rather than a privileged change.
+        if !write.replaces { continue }
+        // And it stores an argument or a constant. `feeGrowthGlobal0X128 = state.growth` is a
+        // computed accumulator that happens to be spelled with "fee" in it.
+        if !stores_a_given_value(f, write.value) { continue }
         if !guarded {
             emit(mut out, ctx, "unprotected-critical-write", "Privileged state is written with no access control",
                 .High, .Medium, write.line,
@@ -2617,6 +2806,26 @@ priv fn field_part(target: str) -> str {
         if depth == 0 { out.push(target[i..i + 1]) }
     }
     out
+}
+
+/// True when the value is something the caller handed over, or a plain constant.
+priv fn stores_a_given_value(f: slithered.ast.Func, value: str) -> bool {
+    if value == "" { return true }
+    for i in 0..f.params.len() {
+        if f.params[i].name != "" && f.params[i].name == value { return true }
+    }
+    if value == "true" || value == "false" || value == "address(0)" { return true }
+    if value == "msg.sender" { return true }
+    is_all_digits_text(value)
+}
+
+priv fn is_all_digits_text(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch < '0' || ch > '9' { return false }
+    }
+    true
 }
 
 const PRIVILEGED: [str; 9] = [
@@ -2671,6 +2880,21 @@ pub fn has_access_control(
         let w: str = GUARD_WORDS[i]
         if has_modifier_like(f, w) { return true }
     }
+    // A modifier named something this tool cannot guess at -- `isOperator`, `requiresAuth` --
+    // still guards, so read its body instead of its name.
+    for i in 0..f.modifiers.len() {
+        let name: str = f.modifiers[i]
+        let .Some(mi) = slithered.summary.index_of(c, name) else { continue }
+        let m = c.funcs[mi]
+        if !m.is_modifier || !m.has_body { continue }
+        let inner = slithered.flow.Flow.of(u, m)
+        for k in 0..inner.checks.len() {
+            if is_sender_check(u, inner.checks[k]) { return true }
+        }
+        for k in 0..inner.expr_ids.len() {
+            if is_sender_check(u, inner.expr_ids[k]) { return true }
+        }
+    }
     for i in 0..fl.checks.len() {
         if is_sender_check(u, fl.checks[i]) { return true }
     }
@@ -2682,7 +2906,8 @@ pub fn has_access_control(
     for i in 0..fl.calls.len() {
         let name: str = fl.calls[i].name
         if name.starts_with("_check") || name.starts_with("_validate")
-            || name.starts_with("_require") || name.starts_with("_authorize") {
+            || name.starts_with("_require") || name.starts_with("_authorize")
+            || name.starts_with("_assert") {
             return true
         }
     }

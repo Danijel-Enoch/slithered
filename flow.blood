@@ -18,6 +18,9 @@ pub struct Write {
     pub name: str
     pub target: str
     pub value: str
+    /// True for a plain `=`. A compound `+=` accrues into whatever is already there, which is
+    /// a different act from replacing it.
+    pub replaces: bool
     pub line: u64
     pub in_loop: bool
     pub order: u64
@@ -154,6 +157,7 @@ priv fn walk_stmt(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool) {
                 name: root_of_text(text),
                 target: text,
                 value: slithered.ast.Unit.text_of(u, value),
+                replaces: op is .None,
                 line,
                 in_loop,
                 order: fl.order,

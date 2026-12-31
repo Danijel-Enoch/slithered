@@ -260,15 +260,22 @@ until argued otherwise, so each carries a recorded **ceiling** (`bench/fp_ceilin
 
 | codebase | files | findings | High | Medium |
 |---|---|---|---|---|
-| openzeppelin-contracts | 264 | 1,253 | 7 | 18 |
-| aave-v3-origin | 186 | 748 | 16 | 12 |
+| openzeppelin-contracts | 264 | 1,242 | 1 | 18 |
+| aave-v3-origin | 186 | 731 | 9 | 12 |
 | solady | 114 | 1,868 | 0 | 3 |
-| seaport | 48 | 235 | 11 | 2 |
-| v4-core | 46 | 176 | 3 | 3 |
-| morpho-blue | 33 | 109 | 1 | 11 |
-| v3-core | 33 | 140 | 8 | 15 |
-| solmate | 20 | 123 | 4 | 1 |
-| **total** | **744** | **4,652** | **50** | **65** |
+| seaport | 48 | 217 | 0 | 2 |
+| v4-core | 46 | 172 | 1 | 3 |
+| morpho-blue | 33 | 101 | 1 | 9 |
+| v3-core | 33 | 122 | 0 | 13 |
+| solmate | 20 | 115 | 0 | 1 |
+| **total** | **744** | **4,568** | **12** | **61** |
+
+Every one of those High findings was then **read against its source and given a verdict**:
+[`bench/VERDICTS.md`](bench/VERDICTS.md). That exercise took High from 50 to 12, because most of
+them were the tool failing to recognise a guard that was sitting right there — a `using L for T`
+directive, a modifier body, an inline reentrancy lock, an allowlist lookup, the difference
+between `=` and `+=`, or a compound assignment operator the parser never learned. Eleven of the
+twelve that stand are findings an auditor would raise; the twelfth is the single-file boundary.
 
 Widening from OpenZeppelin alone to all eight was itself the test of a change, and it found
 things one codebase could not. Going wide took High from 143 to 50 and Medium from 135 to 65 by

@@ -832,3 +832,216 @@ contract C {
 """)
     assert has_rule(names, "transfer-gas-stipend")
 }
+
+// --- Guards and shapes learned by verifying findings against audited code. Each of these was
+// --- a false positive on a real codebase before the rule learned to read the guard.
+
+test "state changed by a method call counts as written" {
+    // `ticks.update(...)` and `arr.push(x)` are not assignments, so nothing recorded a write
+    // and Uniswap v3's mappings looked like they were never initialized.
+    let names = rules_of("""
+pragma solidity 0.8.20;
+library Tick { struct Info { uint256 v; } }
+contract C {
+    mapping(int24 => Tick.Info) public ticks;
+    address[] internal holders;
+    function touch(int24 t) external { ticks.update(t); }
+    function join() external { holders.push(msg.sender); }
+    function count() external view returns (uint256) { return holders.length; }
+    function at(int24 t) external view returns (uint256) { return ticks[t].v; }
+}
+""")
+    assert !has_rule(names, "uninitialized-state")
+}
+
+test "bitwise compound assignment records a write" {
+    // `|=` and `&=` were lexed but never parsed as assignments, so solmate's role bitmaps
+    // looked unwritten.
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => bytes32) public roles;
+    function grant(address who, uint8 role) external { roles[who] |= bytes32(uint256(1) << role); }
+    function revoke(address who, uint8 role) external { roles[who] &= ~bytes32(uint256(1) << role); }
+    function has(address who) external view returns (bytes32) { return roles[who]; }
+}
+""")
+    assert !has_rule(names, "uninitialized-state")
+}
+
+test "a method on a type with a library attached is not an external call" {
+    // Uniswap v4's `currency.transfer(to, amount)` is `CurrencyLibrary.transfer`.
+    let names = rules_of("""
+pragma solidity 0.8.20;
+library CurrencyLibrary { function transfer(address c, address to, uint256 a) internal {} }
+contract C {
+    using CurrencyLibrary for address;
+    mapping(address => uint256) public owed;
+    function take(address currency, address to, uint256 amount) external {
+        owed[currency] -= amount;
+        currency.transfer(to, amount);
+    }
+}
+""")
+    assert !has_rule(names, "unchecked-transfer")
+}
+
+test "an ERC-721 reached through an accessor returns nothing to check" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+interface IERC721 { function transferFrom(address f, address t, uint256 id) external; }
+contract Wrapper {
+    IERC721 private _token;
+    function underlying() public view returns (IERC721) { return _token; }
+    function deposit(address from, uint256 id) external {
+        underlying().transferFrom(from, address(this), id);
+    }
+}
+""")
+    assert !has_rule(names, "unchecked-transfer")
+}
+
+test "packing string literals cannot collide" {
+    // Seaport and ERC-7739 build EIP-712 type strings this way; none of it is attacker input.
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    function typeHash() external pure returns (bytes32) {
+        return keccak256(abi.encodePacked("Order(", "address offerer,", "uint256 amount", ")"));
+    }
+}
+""")
+    assert !has_rule(names, "encode-packed-collision")
+}
+
+test "a guard is read from the modifier's body, not its name" {
+    // Seaport's `isOperator` and solmate's `requiresAuth` match none of the usual words.
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address public operator;
+    address public treasury;
+    modifier isOperator() { require(msg.sender == operator, "no"); _; }
+    function setTreasury(address t) external isOperator { treasury = t; }
+}
+""")
+    assert !has_rule(names, "unprotected-critical-write")
+}
+
+test "an admin-gated upgrade is what delegatecall is for" {
+    let guarded = rules_of("""
+pragma solidity 0.8.20;
+contract Proxy {
+    address public admin;
+    modifier ifAdmin() { require(msg.sender == admin, "no"); _; }
+    function upgradeToAndCall(address impl, bytes calldata data) external ifAdmin {
+        (bool ok, ) = impl.delegatecall(data);
+        require(ok);
+    }
+}
+""")
+    assert !has_rule(guarded, "controlled-delegatecall")
+    // Without the guard it is the real finding again.
+    let open_proxy = rules_of("""
+pragma solidity 0.8.20;
+contract Proxy {
+    function upgradeToAndCall(address impl, bytes calldata data) external {
+        (bool ok, ) = impl.delegatecall(data);
+        require(ok);
+    }
+}
+""")
+    assert has_rule(open_proxy, "controlled-delegatecall")
+}
+
+test "an emptiness check is an initializer guard, through an accessor too" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract Proxy {
+    address private impl;
+    function _implementation() internal view returns (address) { return impl; }
+    function initialize(address logic, bytes memory data) public payable {
+        require(_implementation() == address(0));
+        impl = logic;
+        (bool ok, ) = logic.delegatecall(data);
+        require(ok);
+    }
+}
+""")
+    assert !has_rule(names, "controlled-delegatecall")
+    assert !has_rule(names, "unprotected-initializer")
+}
+
+test "a destination checked against an allowlist is not caller-chosen" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract Router {
+    mapping(address => bool) public allowed;
+    function forward(address target) external payable {
+        require(allowed[target], "not allowed");
+        (bool ok, ) = target.call{value: msg.value}("");
+        require(ok);
+    }
+}
+""")
+    assert !has_rule(names, "arbitrary-send-eth")
+    // The same code without the allowlist is the finding.
+    let open_router = rules_of("""
+pragma solidity 0.8.20;
+contract Router {
+    function forward(address target) external payable {
+        (bool ok, ) = target.call{value: msg.value}("");
+        require(ok);
+    }
+}
+""")
+    assert has_rule(open_router, "arbitrary-send-eth")
+}
+
+test "an inline reentrancy lock counts as much as a modifier" {
+    // Uniswap v3's `swap` requires `slot0.unlocked` and clears it itself.
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract Pool {
+    struct Slot0 { bool unlocked; }
+    Slot0 public slot0;
+    mapping(address => uint256) public owed;
+    function swap(address to, uint256 amount) external {
+        require(slot0.unlocked, "LOK");
+        slot0.unlocked = false;
+        uint256 due = owed[to];
+        (bool ok, ) = to.call{value: due}("");
+        require(ok);
+        owed[to] = 0;
+        slot0.unlocked = true;
+    }
+    function spend(uint256 a) external {
+        require(owed[msg.sender] >= a);
+        owed[msg.sender] -= a;
+    }
+}
+""")
+    assert !has_rule(names, "reentrancy-eth")
+    assert !has_rule(names, "reentrancy-cross-function")
+}
+
+test "a fee accrued from a computation is not a privileged setter" {
+    let accrual = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    struct Fees { uint128 token0; }
+    Fees public protocolFees;
+    function swap(uint256 delta) external { protocolFees.token0 += uint128(delta / 100); }
+}
+""")
+    assert !has_rule(accrual, "unprotected-critical-write")
+    // Storing an argument into a privileged slot still is.
+    let setter = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public feeRate;
+    function setFeeRate(uint256 r) external { feeRate = r; }
+}
+""")
+    assert has_rule(setter, "unprotected-critical-write")
+}
