@@ -1,0 +1,325 @@
+namespace slithered.taint
+
+/// Where a value came from. One bit each, so a value can carry several at once.
+pub const NONE: u32 = 0
+pub const CONST: u32 = 1
+pub const PARAM: u32 = 2
+pub const SENDER: u32 = 4
+pub const VALUE: u32 = 8
+pub const ORIGIN: u32 = 16
+pub const BLOCK: u32 = 32
+pub const BALANCE: u32 = 64
+pub const STORAGE: u32 = 128
+pub const UNPROTECTED: u32 = 256
+pub const CALL_RETURN: u32 = 512
+
+/// Anything an outside caller can choose.
+pub const CALLER_CHOSEN: u32 = 2 | 256
+
+pub fn has(bits: u32, mask: u32) -> bool { (bits & mask) != 0 }
+
+pub fn show(bits: u32) -> str {
+    let parts: Vec<str> = []
+    if has(bits, PARAM) { parts.push("param") }
+    if has(bits, SENDER) { parts.push("msg.sender") }
+    if has(bits, VALUE) { parts.push("msg.value") }
+    if has(bits, ORIGIN) { parts.push("tx.origin") }
+    if has(bits, BLOCK) { parts.push("block data") }
+    if has(bits, BALANCE) { parts.push("balance") }
+    if has(bits, UNPROTECTED) { parts.push("unguarded storage") }
+    if has(bits, STORAGE) { parts.push("storage") }
+    if has(bits, CALL_RETURN) { parts.push("call result") }
+    if parts.len() == 0 { return "constant" }
+    std.text.join(parts, " + ")
+}
+
+/// What flowed into each name inside one function body.
+pub struct Env {
+    priv vars: Map<str, u32>
+    priv params: Vec<str>
+    priv state: Vec<str>
+    priv unprotected: Vec<str>
+    priv storage: Map<str, u32>
+}
+
+/// Builds the flow facts for one function. `unprotected` names the state variables that some
+/// exposed, unguarded function of this contract writes, so reading one of them is as good as
+/// reading a caller's argument.
+pub fn Env.of(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    unprotected: Vec<str>,
+    storage: Map<str, u32>,
+) -> Env {
+    let params: Vec<str> = []
+    for i in 0..f.params.len() {
+        params.push(f.params[i].name.clone())
+    }
+    let state: Vec<str> = []
+    for i in 0..c.state.len() {
+        state.push(c.state[i].name.clone())
+    }
+    let e = Env {
+        vars: Map.new(),
+        params: params.clone(),
+        state,
+        unprotected: unprotected.clone(),
+        storage: storage.clone(),
+    }
+    for i in 0..params.len() {
+        let name: str = params[i]
+        if name != "" { e.vars.insert(name.clone(), PARAM) }
+    }
+    // Two passes: the second lets a value written late in a loop body reach a read earlier
+    // in the same body.
+    walk_body(u, f.body, mut e, 0)
+    walk_body(u, f.body, mut e, 0)
+    e
+}
+
+priv fn walk_body(
+    u: slithered.ast.Unit,
+    body: Vec<u64>,
+    mut e: Env,
+    depth: u64,
+) {
+    if depth > 24 { return }
+    for i in 0..body.len() {
+        walk_stmt(u, body[i], mut e, depth)
+    }
+}
+
+priv fn walk_stmt(
+    u: slithered.ast.Unit,
+    id: u64,
+    mut e: Env,
+    depth: u64,
+) {
+    if depth > 24 { return }
+    match u.stmts[id] {
+        .VarDecl { ty, name, init, line } => {
+            if name == "" { return }
+            let bits = if init is .Some(x) { Env.taint(e, u, x) } else { CONST }
+            Env.set(mut e, name.clone(), bits)
+        },
+        .Assign { target, op, value, line } => {
+            let rhs = Env.taint(e, u, value)
+            let key = slithered.ast.Unit.text_of(u, target)
+            let bits = if op is .Some(_) { rhs | Env.taint(e, u, target) } else { rhs }
+            Env.set(mut e, key, bits)
+        },
+        .If { cond, then_body, else_body, line } => {
+            walk_body(u, then_body, mut e, depth + 1)
+            walk_body(u, else_body, mut e, depth + 1)
+        },
+        .While { cond, body, line } => walk_body(u, body, mut e, depth + 1),
+        .For { init, cond, step, body, line } => {
+            if init is .Some(s) { walk_stmt(u, s, mut e, depth + 1) }
+            walk_body(u, body, mut e, depth + 1)
+            if step is .Some(s) { walk_stmt(u, s, mut e, depth + 1) }
+        },
+        .Block { body, line } => walk_body(u, body, mut e, depth + 1),
+        .Unchecked { body, line } => walk_body(u, body, mut e, depth + 1),
+        _ => (),
+    }
+}
+
+/// Records what a name now holds, keeping anything it already carried: a place assigned on
+/// one branch and left alone on another holds either.
+pub fn Env.set(mut e: Env, key: str, bits: u32) {
+    let before = e.vars.lookup(key.clone()) ?? NONE
+    e.vars.insert(key.clone(), before | bits)
+    // A write through an index or a field also marks the whole variable.
+    let root = root_of(key)
+    if root != key && root != "" {
+        let root_before = e.vars.lookup(root.clone()) ?? NONE
+        e.vars.insert(root, root_before | bits)
+    }
+}
+
+priv fn root_of(s: str) -> str {
+    let dot = s.find(".") ?? s.len()
+    let bracket = s.find("[") ?? s.len()
+    s[0..std.num.min(dot, bracket)].clone()
+}
+
+priv fn Env.names(e: Env, xs: Vec<str>, name: str) -> bool {
+    for i in 0..xs.len() {
+        let x: str = xs[i]
+        if x == name { return true }
+    }
+    false
+}
+
+/// The taint a bare name carries.
+priv fn Env.of_name(e: Env, name: str) -> u32 {
+    if name == "true" || name == "false" || name == "this" { return CONST }
+    if e.vars.lookup(name.clone()) is .Some(bits) { return bits }
+    if Env.names(e, e.params, name) { return PARAM }
+    if Env.names(e, e.state, name) {
+        let extra = if Env.names(e, e.unprotected, name) { UNPROTECTED } else { NONE }
+        // Whatever any function of this contract writes into the slot is what a read of it
+        // can carry, even though the write happened in a different function.
+        let across = e.storage.lookup(name.clone()) ?? NONE
+        return STORAGE | extra | across
+    }
+    NONE
+}
+
+/// What flowed into an expression.
+pub fn Env.taint(e: Env, u: slithered.ast.Unit, id: u64) -> u32 {
+    taint_at(e, u, id, 0)
+}
+
+priv fn taint_at(e: Env, u: slithered.ast.Unit, id: u64, depth: u64) -> u32 {
+    if depth > 24 { return NONE }
+    match u.exprs[id] {
+        .Num { text } => CONST,
+        .Text { text } => CONST,
+        .Nothing => CONST,
+        .Name { name } => Env.of_name(e, name),
+        .Member { base, field } => {
+            let base_text = slithered.ast.Unit.text_of(u, base)
+            if base_text == "msg" {
+                if field == "sender" { return SENDER }
+                if field == "value" { return VALUE }
+                return PARAM
+            }
+            if base_text == "tx" {
+                if field == "origin" { return ORIGIN }
+                return BLOCK
+            }
+            if base_text == "block" {
+                // `chainid` is fixed per chain, so it is configuration rather than entropy.
+                if field == "chainid" { return CONST }
+                return BLOCK
+            }
+            if field == "balance" { return BALANCE | taint_at(e, u, base, depth + 1) }
+            let whole = slithered.ast.Unit.text_of(u, id)
+            if e.vars.lookup(whole.clone()) is .Some(bits) { return bits }
+            taint_at(e, u, base, depth + 1)
+        },
+        .Index { base, key } => {
+            let whole = slithered.ast.Unit.text_of(u, id)
+            let direct = e.vars.lookup(whole) ?? NONE
+            direct | taint_at(e, u, base, depth + 1) | taint_at(e, u, key, depth + 1)
+        },
+        .Unary { op, rhs } => taint_at(e, u, rhs, depth + 1),
+        .Binary { op, lhs, rhs } => {
+            taint_at(e, u, lhs, depth + 1) | taint_at(e, u, rhs, depth + 1)
+        },
+        .Ternary { cond, yes, no } => {
+            taint_at(e, u, yes, depth + 1) | taint_at(e, u, no, depth + 1)
+        },
+        .Group { items } => {
+            let bits = NONE
+            for i in 0..items.len() {
+                bits |= taint_at(e, u, items[i], depth + 1)
+            }
+            bits
+        },
+        .Call { callee, args, opts, opt_vals } => {
+            let name = slithered.ast.Unit.callee_name(u, callee)
+            let bits = NONE
+            for i in 0..args.len() {
+                bits |= taint_at(e, u, args[i], depth + 1)
+            }
+            // A cast, a hash or an encode just carries its arguments' taint through.
+            if is_passthrough(name) { return bits }
+            if name == "blockhash" { return BLOCK | bits }
+            if slithered.ast.Unit.callee_base(u, callee) != "" {
+                return CALL_RETURN | bits
+            }
+            CALL_RETURN | bits
+        },
+    }
+}
+
+const PASSTHROUGH: [str; 16] = [
+    "address", "payable", "uint", "uint256", "uint160", "uint128", "uint64", "uint32", "uint8",
+    "int", "int256", "bytes32", "bytes", "bool", "keccak256", "encodePacked",
+]
+
+priv fn is_passthrough(name: str) -> bool {
+    for i in 0..PASSTHROUGH.len() {
+        let w: str = PASSTHROUGH[i]
+        if name == w { return true }
+    }
+    false
+}
+
+/// What every function of a contract writes into each state variable, unioned. Lets a read
+/// in one function see a `seed = block.prevrandao` that happened in another.
+pub fn storage_flows(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+) -> Map<str, u32> {
+    let acc: Map<str, u32> = Map.new()
+    let empty: Map<str, u32> = Map.new()
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        let bare = Env.of(u, c, f, [], empty.clone())
+        // A constructor argument is deployment configuration, not something a later caller
+        // picks, so it must not make a slot read as caller-chosen.
+        let mask = if f.is_constructor || f.name == c.name { ~PARAM } else { ~NONE }
+        collect_writes(u, c, f.body, bare, mut acc, 0, mask)
+    }
+    // State variables with an initializer carry its flow too.
+    for i in 0..c.state.len() {
+        let v = c.state[i]
+        if v.name == "" { continue }
+        if v.init is .Some(x) {
+            let bare = Env { vars: Map.new(), params: [], state: [], unprotected: [], storage: empty.clone() }
+            let bits = Env.taint(bare, u, x)
+            let before = acc.lookup(v.name.clone()) ?? NONE
+            acc.insert(v.name.clone(), before | bits)
+        }
+    }
+    acc
+}
+
+priv fn collect_writes(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    body: Vec<u64>,
+    e: Env,
+    mut acc: Map<str, u32>,
+    depth: u64,
+    mask: u32,
+) {
+    if depth > 24 { return }
+    for i in 0..body.len() {
+        match u.stmts[body[i]] {
+            .Assign { target, op, value, line } => {
+                let root = root_of(slithered.ast.Unit.text_of(u, target))
+                if root == "" || !Env.names(e, e.state, root) { continue }
+                let bits = Env.taint(e, u, value) & mask
+                let before = acc.lookup(root.clone()) ?? NONE
+                acc.insert(root, before | bits)
+            },
+            .If { cond, then_body, else_body, line } => {
+                collect_writes(u, c, then_body, e, mut acc, depth + 1, mask)
+                collect_writes(u, c, else_body, e, mut acc, depth + 1, mask)
+            },
+            .While { cond, body: inner, line } => {
+                collect_writes(u, c, inner, e, mut acc, depth + 1, mask)
+            },
+            .For { init, cond, step, body: inner, line } => {
+                collect_writes(u, c, inner, e, mut acc, depth + 1, mask)
+            },
+            .Block { body: inner, line } => collect_writes(u, c, inner, e, mut acc, depth + 1, mask),
+            .Unchecked { body: inner, line } => collect_writes(u, c, inner, e, mut acc, depth + 1, mask),
+            _ => (),
+        }
+    }
+}
+
+/// The receiver of a member call, as an expression, so its flow can be read.
+pub fn receiver_of(u: slithered.ast.Unit, callee: u64) -> Option<u64> {
+    match u.exprs[callee] {
+        .Member { base, field } => .Some(base),
+        .Call { callee: inner, .. } => receiver_of(u, inner),
+        _ => .None,
+    }
+}

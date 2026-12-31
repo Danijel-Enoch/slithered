@@ -1,20 +1,17 @@
 pattern                       canon        reloc  recall  robust   safe
 --------------------------------------------------------------------------
-arbitrary-send-erc20           High          XX.    0.50    0.50     ok
-arbitrary-send-eth             High          XXX    0.25    0.25     ok
-controlled-delegatecall        High          ~~~    1.00    0.25    HIT  <- FALSE POSITIVE
+arbitrary-send-erc20           High          .X.    0.75    0.75     ok
+arbitrary-send-eth             High          ...    1.00    1.00     ok
+controlled-delegatecall        High          ...    1.00    1.00     ok
 msg-value-loop                 High          ..X    0.75    0.75     ok
 reentrancy-eth                 High          XX.    0.50    0.50     ok
 suicidal                       High          X..    0.75    0.75     ok
 tx-origin                      Medi          ...    1.00    1.00     ok
 unchecked-lowlevel             Medi          ...    1.00    1.00     ok
-unchecked-transfer             High          XX.    0.50    0.50     ok
+unchecked-transfer             High          ...    1.00    1.00     ok
 unprotected-critical-write     High          XX.    0.50    0.50     ok
-weak-prng                      High          X.X    0.50    0.50     ok
+weak-prng                      High          ...    1.00    1.00     ok
 --------------------------------------------------------------------------
-TOTAL                                               0.66    0.59
+TOTAL                                               0.84    0.84
 
 legend:  . caught at the same severity as canonical    ~ caught but downgraded    X missed
-
-failures:
-  - controlled-delegatecall: safe.sol reports controlled-delegatecall

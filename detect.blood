@@ -173,9 +173,23 @@ priv fn contract(
     // functions are visible) but report only on the members this contract declares.
     let c = fulls[ci]
     let flows = all_flows[ci]
+    // State that any exposed, unguarded function writes is as caller-chosen as an argument.
+    let unprotected: Vec<str> = []
+    for i in 0..c.funcs.len() {
+        if i >= flows.len() { break }
+        let f = c.funcs[i]
+        if !is_exposed(f) || f.is_constructor { continue }
+        if has_access_control(u, c, f, flows[i]) { continue }
+        for w in 0..flows[i].writes.len() {
+            let name: str = flows[i].writes[w].name
+            if is_state(c, name) && !seen_name(unprotected, name) { unprotected.push(name.clone()) }
+        }
+    }
+    let storage_flows = slithered.taint.storage_flows(u, c)
     for i in 0..own.funcs.len() {
         if i >= flows.len() { break }
-        func(u, c, c.funcs[i], flows[i], mut out)
+        let env = slithered.taint.Env.of(u, c, c.funcs[i], unprotected, storage_flows)
+        func(u, c, c.funcs[i], flows[i], env, mut out)
     }
     check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)
     check_shadowed_state(u, own, mut out)
@@ -427,6 +441,7 @@ priv fn func(
     c: slithered.ast.Contract,
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
     mut out: Vec<Finding>,
 ) {
     if !f.has_body { return }
@@ -435,13 +450,13 @@ priv fn func(
     let exposed = is_exposed(f) && !f.is_modifier
 
     check_reentrancy(u, c, f, fl, ctx, mut out)
-    check_calls(u, c, f, fl, ctx, guarded, exposed, mut out)
+    check_calls(u, c, f, fl, env, ctx, guarded, exposed, mut out)
     check_ignored_results(u, fl, ctx, mut out)
     check_origin(fl, ctx, f, mut out)
     check_loops(u, c, fl, ctx, mut out)
     check_zero_address(u, c, f, fl, ctx, mut out)
     check_shadowing(c, f, fl, ctx, mut out)
-    check_expr_patterns(u, fl, ctx, mut out)
+    check_expr_patterns(u, env, fl, ctx, mut out)
     check_dangerous_equality(u, f, fl, ctx, mut out)
     check_assembly(u, f, fl, ctx, mut out)
     check_deprecated(u, fl, ctx, mut out)
@@ -541,6 +556,16 @@ priv fn seen_name(seen: Vec<str>, name: str) -> bool {
     false
 }
 
+/// What flowed into the address a member call is aimed at.
+priv fn receiver_taint(
+    u: slithered.ast.Unit,
+    env: slithered.taint.Env,
+    callee: u64,
+) -> u32 {
+    let .Some(base) = slithered.taint.receiver_of(u, callee) else { return slithered.taint.NONE }
+    slithered.taint.Env.taint(env, u, base)
+}
+
 priv fn call_text(c: slithered.flow.Call) -> str {
     if c.base == "" { return c.name.clone() }
     let s = c.base.clone()
@@ -555,6 +580,7 @@ priv fn check_calls(
     c: slithered.ast.Contract,
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
     ctx: Ctx,
     guarded: bool,
     exposed: bool,
@@ -573,11 +599,14 @@ priv fn check_calls(
                 call.line, "`$target` returns false on failure instead of reverting.")
         }
         if call.name == "delegatecall" {
-            let sev: Severity = if param_derived(f, call.base) { .High } else { .Medium }
-            let conf: Confidence = if param_derived(f, call.base) { .High } else { .Low }
-            emit(mut out, ctx, "controlled-delegatecall", "Delegatecall to an address the caller picks",
-                sev, conf, call.line,
-                "`$target` runs foreign code against this contract's storage.")
+            // Only a target the caller can steer is the vulnerability; `low-level-calls`
+            // already records every delegatecall for inventory.
+            let bits = receiver_taint(u, env, call.callee)
+            if exposed && slithered.taint.has(bits, slithered.taint.CALLER_CHOSEN) {
+                emit(mut out, ctx, "controlled-delegatecall", "Delegatecall to an address the caller picks",
+                    .High, .High, call.line,
+                    "`$target` runs foreign code against this contract's storage, and its target comes from ${slithered.taint.show(bits)}.")
+            }
         }
         if (call.name == "transfer" || call.name == "transferFrom")
             && call.args.len() >= 2
@@ -590,7 +619,10 @@ priv fn check_calls(
         }
         if call.name == "transferFrom" && call.args.len() >= 3 && exposed && !guarded {
             let from = slithered.ast.Unit.text_of(u, call.args[0])
-            if param_derived(f, from) && !checks_a_signature(fl) {
+            let from_bits = slithered.taint.Env.taint(env, u, call.args[0])
+            if slithered.taint.has(from_bits, slithered.taint.CALLER_CHOSEN)
+                && !slithered.taint.has(from_bits, slithered.taint.SENDER)
+                && !checks_a_signature(fl) {
                 emit(mut out, ctx, "arbitrary-send-erc20", "Token is pulled from a caller-chosen address",
                     .High, .Medium, call.line,
                     "`$target` takes `$from` from the caller, so anyone who has approved this contract can be drained.")
@@ -603,11 +635,11 @@ priv fn check_calls(
             }
         }
         if slithered.flow.Call.sends_value(call) && exposed && !guarded {
-            let dest = if call.base == "" { "" } else { call.base.clone() }
-            if param_derived(f, dest) {
+            let bits = receiver_taint(u, env, call.callee)
+            if slithered.taint.has(bits, slithered.taint.CALLER_CHOSEN) {
                 emit(mut out, ctx, "arbitrary-send-eth", "Ether is sent to a caller-chosen address",
                     .High, .Medium, call.line,
-                    "`$target` sends ether to `$dest`, which comes straight from the call arguments.")
+                    "`$target` sends ether to an address that comes from ${slithered.taint.show(bits)}, and nothing in `${f.name}` checks who is calling.")
             }
         }
         if call.name == "call" || call.name == "delegatecall" || call.name == "staticcall" {
@@ -631,13 +663,21 @@ priv fn check_ignored_results(
     for i in 0..fl.decl_names.len() {
         let name: str = fl.decl_names[i]
         if name == "" { continue }
-        if u.exprs[fl.decl_inits[i]] is .Call { callee, .. } {
+        if u.exprs[fl.decl_inits[i]] is .Call { callee, args, .. } {
             let called = slithered.ast.Unit.callee_name(u, callee)
             if !slithered.flow.is_lowlevel(called) { continue }
             if slithered.flow.Flow.reads_name(fl, name) { continue }
-            emit(mut out, ctx, "unchecked-lowlevel", "Low-level call result is captured but never checked",
-                .Medium, .High, fl.decl_lines[i],
-                "`$name` holds whether `$called` succeeded, and nothing reads it.")
+            // `bool ok = token.transfer(to, amount)` is an ERC-20 result, not a raw call.
+            let erc20 = (called == "transfer" || called == "transferFrom") && args.len() >= 2
+            if erc20 {
+                emit(mut out, ctx, "unchecked-transfer", "Return value of an ERC-20 transfer is ignored",
+                    .High, .Medium, fl.decl_lines[i],
+                    "`$name` holds whether `$called` succeeded, and nothing reads it; some tokens report failure that way instead of reverting.")
+            } else {
+                emit(mut out, ctx, "unchecked-lowlevel", "Low-level call result is captured but never checked",
+                    .Medium, .High, fl.decl_lines[i],
+                    "`$name` holds whether `$called` succeeded, and nothing reads it.")
+            }
         }
     }
 }
@@ -1318,6 +1358,7 @@ priv fn mentions_any_param(f: slithered.ast.Func, text: str) -> bool {
 /// Expression-shaped rules: weak randomness, timestamps, rounding and `== true`.
 priv fn check_expr_patterns(
     u: slithered.ast.Unit,
+    env: slithered.taint.Env,
     fl: slithered.flow.Flow,
     ctx: Ctx,
     mut out: Vec<Finding>,
@@ -1363,7 +1404,8 @@ priv fn check_expr_patterns(
                         .Low, .Medium, line,
                         "Validators can nudge `block.timestamp`, so `${slithered.ast.Unit.text_of(u, id)}` is only approximately ordered.")
                 }
-                if op is .Mod && !said_prng && uses_block_entropy(u, lhs) {
+                // Block data reduced into a range is the shape of a lottery draw.
+                if op is .Mod && !said_prng && flows_from_block(u, env, lhs) {
                     said_prng = true
                     emit(mut out, ctx, "weak-prng", "Randomness comes from block data", .High, .Medium,
                         line, "`${slithered.ast.Unit.text_of(u, id)}` is predictable; miners and callers can choose the outcome.")
@@ -1371,26 +1413,21 @@ priv fn check_expr_patterns(
             },
             .Call { callee, args, .. } => {
                 let name = slithered.ast.Unit.callee_name(u, callee)
+                // `blockhash` has no use other than as entropy, so a cast of it is enough
+                // on its own.
                 if is_cast(name) && !said_prng {
                     for a in 0..args.len() {
-                        if uses_block_entropy(u, args[a]) {
+                        if slithered.ast.Unit.text_of(u, args[a]).contains("blockhash") {
                             said_prng = true
-                            emit(mut out, ctx, "weak-prng", "Randomness comes from block data",
+                            emit(mut out, ctx, "weak-prng", "Randomness comes from a block hash",
                                 .High, .Medium, line,
-                                "`${slithered.ast.Unit.text_of(u, id)}` turns block data into a number; anyone can compute it before sending a transaction.")
+                                "`${slithered.ast.Unit.text_of(u, id)}` turns a block hash into a number; anyone can compute it before sending a transaction.")
                         }
                     }
                 }
-                if (name == "keccak256" || name == "sha256" || name == "sha3") && !said_prng {
-                    for a in 0..args.len() {
-                        if uses_block_entropy(u, args[a]) {
-                            said_prng = true
-                            emit(mut out, ctx, "weak-prng", "Randomness comes from block data",
-                                .High, .Medium, line,
-                                "Hashing block data is not random; anyone can compute `${slithered.ast.Unit.text_of(u, id)}` before sending a transaction.")
-                        }
-                    }
-                }
+                // A hash of block data is only randomness once something reduces it into a
+                // range; on its own it is an identifier, which is what EIP-712 domain
+                // separators and Governor operation ids are.
             },
             _ => (),
         }
@@ -1504,6 +1541,18 @@ priv fn is_cast(name: str) -> bool {
         if name == w { return true }
     }
     false
+}
+
+/// Block data reaching a value, however many assignments away.
+priv fn flows_from_block(
+    u: slithered.ast.Unit,
+    env: slithered.taint.Env,
+    id: u64,
+) -> bool {
+    if slithered.taint.has(slithered.taint.Env.taint(env, u, id), slithered.taint.BLOCK) {
+        return true
+    }
+    uses_block_entropy(u, id)
 }
 
 priv fn uses_block_entropy(u: slithered.ast.Unit, id: u64) -> bool {

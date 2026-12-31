@@ -1,0 +1,151 @@
+namespace slithered.taint
+
+priv fn env_for(src: str, fname: str) -> (slithered.ast.Unit, Env) {
+    let u = slithered.parse.file("t.sol", src)
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let flows = storage_flows(u, c)
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == fname {
+            return (u, Env.of(u, c, c.funcs[i], [], flows))
+        }
+    }
+    (u, Env.of(u, c, c.funcs[0], [], flows))
+}
+
+/// The taint of the last statement's value, for a one-expression probe.
+priv fn taint_of_last(u: slithered.ast.Unit, e: Env, fname: str) -> u32 {
+    let c = u.contracts[0]
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        if f.name != fname || f.body.len() == 0 { continue }
+        let last = f.body[f.body.len() - 1]
+        if u.stmts[last] is .Return { value, line } {
+            if value is .Some(x) { return Env.taint(e, u, x) }
+        }
+    }
+    NONE
+}
+
+test "a parameter stays tainted through local aliases" {
+    let pair = env_for("""
+pragma solidity 0.8.20;
+contract C {
+    function f(address to) public pure returns (address) {
+        address a = to;
+        address b = a;
+        return b;
+    }
+}
+""", "f")
+    let bits = taint_of_last(pair.0, pair.1, "f")
+    assert has(bits, PARAM)
+    assert has(bits, CALLER_CHOSEN)
+}
+
+test "a cast does not launder a parameter" {
+    let pair = env_for("""
+pragma solidity 0.8.20;
+contract C {
+    function f(address to) public pure returns (address) {
+        return address(uint160(to));
+    }
+}
+""", "f")
+    assert has(taint_of_last(pair.0, pair.1, "f"), PARAM)
+}
+
+test "chain context is told apart from a caller's argument" {
+    let pair = env_for("""
+pragma solidity 0.8.20;
+contract C {
+    function s() public view returns (address) { return msg.sender; }
+    function o() public view returns (address) { return tx.origin; }
+    function t() public view returns (uint256) { return block.timestamp; }
+    function cid() public view returns (uint256) { return block.chainid; }
+    function bal() public view returns (uint256) { return address(this).balance; }
+}
+""", "s")
+    let u = pair.0
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let flows = storage_flows(u, c)
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        let e = Env.of(u, c, f, [], flows)
+        let bits = taint_of_last(u, e, f.name)
+        match f.name {
+            "s" => assert has(bits, SENDER) && !has(bits, PARAM),
+            "o" => assert has(bits, ORIGIN),
+            "t" => assert has(bits, BLOCK),
+            // `block.chainid` is fixed per chain, so it is configuration, not entropy.
+            "cid" => assert !has(bits, BLOCK),
+            "bal" => assert has(bits, BALANCE),
+            _ => (),
+        }
+    }
+}
+
+test "storage carries what another function wrote into it" {
+    let pair = env_for("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 private seed;
+    function reseed() public { seed = block.prevrandao; }
+    function read() public view returns (uint256) { return seed; }
+}
+""", "read")
+    let bits = taint_of_last(pair.0, pair.1, "read")
+    assert has(bits, BLOCK)
+    assert has(bits, STORAGE)
+}
+
+test "a constructor argument is deployment config, not a caller's choice" {
+    let pair = env_for("""
+pragma solidity 0.8.20;
+contract C {
+    address public immutable impl;
+    constructor(address a) { impl = a; }
+    function read() public view returns (address) { return impl; }
+}
+""", "read")
+    let bits = taint_of_last(pair.0, pair.1, "read")
+    assert has(bits, STORAGE)
+    assert !has(bits, PARAM)
+    assert !has(bits, CALLER_CHOSEN)
+}
+
+test "storage an unguarded setter writes counts as caller-chosen" {
+    let u = slithered.parse.file("t.sol", """
+pragma solidity 0.8.20;
+contract C {
+    address public impl;
+    function setImpl(address a) public { impl = a; }
+    function read() public view returns (address) { return impl; }
+}
+""")
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let flows = storage_flows(u, c)
+    let unguarded: Vec<str> = ["impl"]
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name != "read" { continue }
+        let e = Env.of(u, c, c.funcs[i], unguarded, flows)
+        let bits = taint_of_last(u, e, "read")
+        assert has(bits, UNPROTECTED)
+        assert has(bits, CALLER_CHOSEN)
+    }
+}
+
+test "a literal carries nothing a caller can steer" {
+    let pair = env_for("""
+pragma solidity 0.8.20;
+contract C {
+    function f() public pure returns (uint256) { return 7 + 1; }
+}
+""", "f")
+    assert !has(taint_of_last(pair.0, pair.1, "f"), CALLER_CHOSEN)
+}
+
+test "the flow description reads as prose" {
+    assert show(NONE) == "constant"
+    assert show(PARAM) == "param"
+    assert show(PARAM | BLOCK) == "param + block data"
+}
