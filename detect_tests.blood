@@ -1045,3 +1045,60 @@ contract C {
 """)
     assert has_rule(setter, "unprotected-critical-write")
 }
+
+// --- Write visibility through storage pointers, found by running on a real audit target. ---
+
+test "a write through a storage pointer is a write to the slot" {
+    // `FeeState storage s = withdrawFees[id]; s.locked = x` never mentions `withdrawFees` on
+    // the left of an assignment, so nothing recorded a write to it.
+    let names = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    struct FeeState { uint256 locked; }
+    mapping(uint256 => FeeState) public withdrawFees;
+    function lock(uint256 id, uint256 amount) external {
+        FeeState storage feeState = withdrawFees[id];
+        feeState.locked = amount;
+    }
+    function locked(uint256 id) external view returns (uint256) { return withdrawFees[id].locked; }
+}
+""")
+    assert !has_rule(names, "uninitialized-state")
+}
+
+test "a push through a storage pointer is a write, and not a call to anyone" {
+    let names = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    struct Entry { address who; }
+    mapping(uint16 => Entry[]) internal _entries;
+    mapping(address => uint16) internal _owner;
+    function add(uint16 chainId, address who) external {
+        Entry[] storage entries = _entries[chainId];
+        entries.push(Entry({who: who}));
+        _owner[who] = chainId;
+    }
+    function count(uint16 chainId) external view returns (uint256) { return _entries[chainId].length; }
+    function ownerOf(address who) external view returns (uint16) { return _owner[who]; }
+}
+""")
+    assert !has_rule(names, "uninitialized-state")
+    // `entries.push(...)` is an array operation, so there is no external call to be after.
+    assert !has_rule(names, "reentrancy-no-eth")
+}
+
+test "assigning to a struct field named length is not resizing an array" {
+    // Removed from Solidity in 0.6, so in later code `plan.length = n` is a struct field.
+    let names = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    struct Plan { uint16 length; }
+    mapping(uint256 => Plan) private _plans;
+    function propose(uint256 id, uint16 n) external {
+        Plan storage plan = _plans[id];
+        plan.length = n;
+    }
+}
+""")
+    assert !has_rule(names, "controlled-array-length")
+}

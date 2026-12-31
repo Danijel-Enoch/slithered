@@ -239,7 +239,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
             },
         }
         if kind.kind is .Dir {
-            gather(given, mut sources, cfg, 0)?
+            // Exclusions are matched below the directory the caller named, not against the
+            // whole absolute path: asking for `~/audits/thing/src` must not be filtered out
+            // because an ancestor happens to be called `audits`.
+            gather(given, given, mut sources, cfg, 0)?
             continue
         }
         sources.push(given.clone())
@@ -249,6 +252,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
         return 2
     }
     let worst: u64 = 0
+    let totals: Vec<slithered.detect.Finding> = []
     for i in 0..sources.len() {
         let path: str = sources[i]
         let src = read_source(path) catch {
@@ -264,8 +268,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
             },
         }
         let u = slithered.parse.file(path, src)
-        let code = handle(cfg, u)?
+        let code = handle(cfg, u, mut totals)?
         if code > worst { worst = code }
+    }
+    // One line for the whole run, so a directory scan does not end on the last file's tally.
+    if sources.len() > 1 && !cfg.json && (cfg.command == "detect" || cfg.command == "all") {
+        std.sys.Stdio.write_out(slithered.report.run_summary(sources.len(), totals))?
     }
     if unreadable { return 2 }
     worst.to_u8()
@@ -278,10 +286,11 @@ priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn handle(
     cfg: Config,
     u: slithered.ast.Unit,
+    mut totals: Vec<slithered.detect.Finding>,
 ) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let code: u64 = 0
     if cfg.command == "detect" || cfg.command == "all" {
-        code = std.num.max(code, run_detect(cfg, u)?)
+        code = std.num.max(code, run_detect(cfg, u, mut totals)?)
     }
     if cfg.command == "fuzz" || cfg.command == "all" {
         code = std.num.max(code, run_fuzz(cfg, u)?)
@@ -295,6 +304,7 @@ priv fn handle(
 priv fn run_detect(
     cfg: Config,
     u: slithered.ast.Unit,
+    mut totals: Vec<slithered.detect.Finding>,
 ) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let raw = slithered.detect.unit(u)
     let all = if cfg.verify {
@@ -311,6 +321,7 @@ priv fn run_detect(
         if f.severity < cfg.min { continue }
         if excluded(cfg, f.rule) { continue }
         if f.severity >= cfg.fail_on { failing = true }
+        totals.push(f.clone())
         kept.push(f.clone())
     }
     if cfg.json {
@@ -390,6 +401,7 @@ priv fn targetable(cfg: Config, c: slithered.ast.Contract) -> bool {
 /// Collects every `.sol` file under a directory, skipping excluded paths.
 priv fn gather(
     dir: str,
+    root: str,
     mut out: Vec<str>,
     cfg: Config,
     depth: u64,
@@ -410,10 +422,10 @@ priv fn gather(
         let name: str = names[i]
         if name.starts_with(".") { continue }
         let path = std.path.join(dir, name)
-        if path_excluded(cfg, path) { continue }
+        if path_excluded(cfg, below(root, path)) { continue }
         let kind = entry_kind(entries, name)
         if kind is .Dir {
-            gather(path, mut out, cfg, depth + 1)?
+            gather(path, root, mut out, cfg, depth + 1)?
             continue
         }
         if name.ends_with(".sol") { out.push(path) }
@@ -425,6 +437,17 @@ priv fn entry_kind(entries: Vec<std.sys.DirEntry>, name: str) -> std.sys.FileKin
         if entries[i].name == name { return entries[i].kind }
     }
     .Other
+}
+
+/// The part of a path below the directory the caller named, with a leading separator so that
+/// a fragment such as `/test/` still matches a top-level `test` directory.
+priv fn below(root: str, path: str) -> str {
+    if !path.starts_with(root) { return path.clone() }
+    let tail: view str = path[root.len()..]
+    if tail.starts_with("/") { return tail.to_owned() }
+    let out = "/"
+    out.push(tail)
+    out
 }
 
 priv fn path_excluded(cfg: Config, path: str) -> bool {

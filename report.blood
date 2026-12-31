@@ -51,6 +51,13 @@ pub fn findings_text(
     s
 }
 
+/// One tally for a whole directory scan.
+pub fn run_summary(files: u64, findings: Vec<slithered.detect.Finding>) -> str {
+    let s = "\n$files file(s) scanned. "
+    s.push(summary(findings))
+    s
+}
+
 priv fn summary(findings: Vec<slithered.detect.Finding>) -> str {
     let high: u64 = 0
     let medium: u64 = 0

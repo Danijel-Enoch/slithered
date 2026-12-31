@@ -280,8 +280,11 @@ priv fn check_state_vars(
             written = true
             written_outside_ctor = true
         }
+        // A non-private slot in a contract with no constructor belongs to a base that some
+        // other file inherits and writes, which this tool cannot see.
+        let is_mixin = !(v.vis is .Private) && !has_constructor(own)
         // Only worth reporting when something actually reads the zero value back.
-        if !written && read && !abstract_base && v.init is .None && !v.is_immutable {
+        if !written && read && !abstract_base && !is_mixin && v.init is .None && !v.is_immutable {
             emit(mut out, ctx, "uninitialized-state", "State variable is never initialized",
                 .High, .Medium, v.line,
                 "`${v.name}` is never written, so every read returns the zero value.")
@@ -358,10 +361,17 @@ priv fn mutated_through_a_call(
     let container = is_storage_container(ty)
     for i in 0..flows.len() {
         let fl = flows[i]
+        // Taking a storage pointer to the slot is enough: it may be written here, or passed to
+        // a function that writes it. Either way "never written" is no longer provable.
+        for a in 0..fl.alias_roots.len() {
+            if fl.alias_roots[a] == name { return true }
+        }
         for k in 0..fl.calls.len() {
             let call = fl.calls[k]
             if call.base == "" { continue }
-            if root_of_path(call.base) != name { continue }
+            // `entries.push(x)` where `entries` is a storage pointer into this mapping.
+            let receiver = slithered.flow.Flow.resolve_alias(fl, root_of_path(call.base))
+            if receiver != name { continue }
             // `push` and `pop` change an array whatever its element type.
             if call.name == "push" || call.name == "pop" { return true }
             if container { return true }
@@ -391,6 +401,13 @@ pub fn is_abstract(c: slithered.ast.Contract) -> bool {
     for i in 0..c.funcs.len() {
         let f = c.funcs[i]
         if !f.has_body && !f.is_modifier { return true }
+    }
+    false
+}
+
+priv fn has_constructor(c: slithered.ast.Contract) -> bool {
+    for i in 0..c.funcs.len() {
+        if is_initializer(c.funcs[i], c.name) { return true }
     }
     false
 }
@@ -556,7 +573,7 @@ priv fn func(
     check_assembly(u, f, fl, ctx, mut out)
     check_deprecated(u, fl, ctx, mut out)
     check_msg_value(f, fl, ctx, mut out)
-    check_array_length(c, fl, ctx, mut out)
+    check_array_length(u, c, fl, ctx, mut out)
     check_balance_reliance(u, c, f, fl, ctx, mut out)
     check_oracle_use(u, c, f, fl, env, ctx, mut out)
     check_swap_guards(u, f, fl, env, ctx, mut out)
@@ -701,10 +718,14 @@ pub fn leaves_contract(
     // `transfer` names both an address member and a very common library function, so the
     // receiver's type has to be settled first.
     let bare = !call.base.contains("(") && !call.base.contains("[") && !call.base.contains(".")
+    // `arr.push(x)` is an array operation, never a call to anyone.
+    if call.name == "push" || call.name == "pop" { return false }
     if bare {
         let declared0 = slithered.flow.Flow.type_of(fl, call.base)
         let ty0 = if declared0 != "" { declared0 } else { state_type(c, call.base) }
         if ty0 != "" && attached_library(u, ty0) { return false }
+        // A receiver that is an array, a mapping or a struct holds data, not an address.
+        if ty0 != "" && is_storage_container(ty0) { return false }
     }
     if slithered.flow.is_lowlevel(call.name) { return true }
     // A receiver built from an expression (`IERC20(x).transfer(...)`) is an address.
@@ -2232,15 +2253,20 @@ priv fn check_msg_value(
 
 /// Writing `array.length` directly, which Solidity 0.4 allowed.
 priv fn check_array_length(
+    u: slithered.ast.Unit,
     c: slithered.ast.Contract,
     fl: slithered.flow.Flow,
     ctx: Ctx,
     mut out: Vec<Finding>,
 ) {
+    // Assigning to `array.length` was removed in Solidity 0.6, so in later code a write to
+    // something called `length` is a struct field of that name.
+    if u.pragma != "" && pragma_minor(u.pragma) >= 6 { return }
     for w in 0..fl.writes.len() {
         let write = fl.writes[w]
         if !write.target.ends_with(".length") { continue }
         if !is_state(c, write.name) { continue }
+        if !state_type(c, write.name).contains("[") { continue }
         emit(mut out, ctx, "controlled-array-length", "Array length is assigned directly",
             .High, .Medium, write.line,
             "Setting `${write.target}` resizes storage without clearing it, so the array can be made to overlap other slots.")

@@ -44,6 +44,10 @@ pub struct Flow {
     pub assembly_lines: Vec<u64>
     pub expr_ids: Vec<u64>
     pub expr_lines: Vec<u64>
+    /// Locals that are storage pointers, and the state variable each one aims at:
+    /// `FeeState storage s = withdrawFees[id]` makes a write to `s.x` a write to `withdrawFees`.
+    pub alias_names: Vec<str>
+    pub alias_roots: Vec<str>
     pub decl_names: Vec<str>
     pub decl_inits: Vec<u64>
     pub decl_lines: Vec<u64>
@@ -89,6 +93,16 @@ pub fn Call.sends_value(c: Call) -> bool {
     c.with_value || c.name == "transfer" || c.name == "send"
 }
 
+/// Follows a storage pointer back to the state variable it names.
+pub fn Flow.resolve_alias(fl: Flow, root: str) -> str { resolve_alias(fl, root) }
+
+priv fn resolve_alias(fl: Flow, root: str) -> str {
+    for i in 0..fl.alias_names.len() {
+        if fl.alias_names[i] == root { return fl.alias_roots[i].clone() }
+    }
+    root.clone()
+}
+
 priv fn root_of_text(s: str) -> str {
     let cut = s.find(".") ?? s.len()
     let stop = s.find("[") ?? cut
@@ -115,6 +129,8 @@ pub fn Flow.of(u: slithered.ast.Unit, f: slithered.ast.Func) -> Flow {
         assembly_lines: [],
         expr_ids: [],
         expr_lines: [],
+        alias_names: [],
+        alias_roots: [],
         decl_names: [],
         decl_inits: [],
         decl_lines: [],
@@ -141,6 +157,16 @@ priv fn walk_stmt(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool) {
         .VarDecl { ty, name, init, line } => {
             fl.locals.push(name.clone())
             fl.local_types.push(ty.clone())
+            // A storage pointer is another name for the slot it was taken from.
+            if ty.contains(" storage") && name != "" {
+                if init is .Some(src) {
+                    let target = root_of_text(slithered.ast.Unit.text_of(u, src))
+                    if target != "" {
+                        fl.alias_names.push(name.clone())
+                        fl.alias_roots.push(target)
+                    }
+                }
+            }
             if init is .Some(e) {
                 fl.decl_names.push(name.clone())
                 fl.decl_inits.push(e)
@@ -154,7 +180,7 @@ priv fn walk_stmt(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool) {
             let text = slithered.ast.Unit.text_of(u, target)
             fl.order += 1
             fl.writes.push(Write {
-                name: root_of_text(text),
+                name: resolve_alias(fl, root_of_text(text)),
                 target: text,
                 value: slithered.ast.Unit.text_of(u, value),
                 replaces: op is .None,

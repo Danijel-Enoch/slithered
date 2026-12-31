@@ -21,6 +21,15 @@ test "fuzz and prove options reach the config" {
     assert cfg.max_paths == 12
 }
 
+test "an excluded name above the requested directory does not filter it out" {
+    // Asking for `~/audits/thing/src` must scan it, even though `/audits/` is on the skip list.
+    let cfg = parse_args(["detect", "/home/me/audits/thing/src"])
+    let root = "/home/me/audits/thing/src"
+    assert !path_excluded(cfg, below(root, "/home/me/audits/thing/src/Vault.sol"))
+    assert path_excluded(cfg, below(root, "/home/me/audits/thing/src/test/Vault.t.sol"))
+    assert below(root, "/home/me/audits/thing/src/a/B.sol") == "/a/B.sol"
+}
+
 test "test and script paths are skipped unless the caller says otherwise" {
     let cfg = parse_args(["detect", "contracts"])
     assert path_excluded(cfg, "src/tests/Foo.sol")
