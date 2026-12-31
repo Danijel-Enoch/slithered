@@ -201,13 +201,31 @@ contract T {
     assert has_rule(names, "unchecked-lowlevel") || has_rule(names, "unchecked-transfer")
 }
 
+test "comparing a recorded block height to the current one is sound" {
+    // `_lastCallTxs[sender] == block.number` is the one-call-per-block idiom. Both sides move
+    // together, so neither party can force the branch.
+    let same_block = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) private _lastCall;
+    uint256 public calls;
+    function act() external {
+        require(_lastCall[msg.sender] != block.number, "repeat");
+        _lastCall[msg.sender] = block.number;
+        calls += 1;
+    }
+}
+""")
+    assert !has_rule(same_block, "incorrect-equality")
+}
+
 test "a strict equality in a view helper is not reported (crytic/slither#3041)" {
     let helper = rules_of("""
 pragma solidity 0.8.20;
 contract C {
-    uint256 public immutable deployBlock;
-    constructor() { deployBlock = block.number; }
-    function isDeployBlock() external view returns (bool) { return block.number == deployBlock; }
+    uint256 public immutable target;
+    constructor(uint256 t) { target = t; }
+    function isExactly() external view returns (bool) { return address(this).balance == target; }
 }
 """)
     // Still reported for parity with slither, but at Low confidence because nothing here
@@ -216,27 +234,27 @@ contract C {
     assert confidence_of(slithered.parse.file("h.sol", """
 pragma solidity 0.8.20;
 contract C {
-    uint256 public immutable deployBlock;
-    constructor() { deployBlock = block.number; }
-    function isDeployBlock() external view returns (bool) { return block.number == deployBlock; }
+    uint256 public immutable target;
+    constructor(uint256 t) { target = t; }
+    function isExactly() external view returns (bool) { return address(this).balance == target; }
 }
 """), "incorrect-equality") is .Low
     // The same comparison gating a state write is reported at Medium confidence.
     let gating = rules_of("""
 pragma solidity 0.8.20;
 contract C {
-    uint256 public deployBlock;
+    uint256 public target;
     uint256 public hits;
-    function tick() external { if (block.number == deployBlock) { hits += 1; } }
+    function tick() external { if (address(this).balance == target) { hits += 1; } }
 }
 """)
     assert has_rule(gating, "incorrect-equality")
     assert confidence_of(slithered.parse.file("g.sol", """
 pragma solidity 0.8.20;
 contract C {
-    uint256 public deployBlock;
+    uint256 public target;
     uint256 public hits;
-    function tick() external { if (block.number == deployBlock) { hits += 1; } }
+    function tick() external { if (address(this).balance == target) { hits += 1; } }
 }
 """), "incorrect-equality") is .Medium
 }

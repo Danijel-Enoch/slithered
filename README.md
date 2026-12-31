@@ -18,7 +18,7 @@ program.
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test      # 109 tests
+blood test      # 114 tests
 blood lint      # 0 findings
 blood build     # -> ./slithered
 ```
@@ -166,7 +166,9 @@ build at Low and above by default; change it with `--fail-on`.
 
 Full numbers, corpora, method and caveats: **[BENCHMARKS.md](BENCHMARKS.md)**. Every High
 finding on audited code was read against its source and given a verdict:
-**[bench/VERDICTS.md](bench/VERDICTS.md)**. Reproduce with `./bench/run_all.sh`.
+**[bench/VERDICTS.md](bench/VERDICTS.md)**. Findings on a real audit target were turned into
+runnable `check_*` proofs: **[bench/poc/](bench/poc/README.md)**. Reproduce with
+`./bench/run_all.sh`.
 
 | benchmark | their tool | slithered |
 |---|---|---|

@@ -569,7 +569,7 @@ priv fn func(
     check_zero_address(u, c, f, fl, ctx, mut out)
     check_shadowing(c, f, fl, ctx, mut out)
     check_expr_patterns(u, c, env, fl, ctx, mut out)
-    check_dangerous_equality(u, f, fl, ctx, mut out)
+    check_dangerous_equality(u, f, fl, env, ctx, mut out)
     check_assembly(u, f, fl, ctx, mut out)
     check_deprecated(u, fl, ctx, mut out)
     check_msg_value(f, fl, ctx, mut out)
@@ -2574,6 +2574,7 @@ priv fn check_dangerous_equality(
     u: slithered.ast.Unit,
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
     ctx: Ctx,
     mut out: Vec<Finding>,
 ) {
@@ -2598,6 +2599,16 @@ priv fn check_dangerous_equality(
             let b = slithered.ast.Unit.text_of(u, rhs)
             if a == "true" || b == "true" || a == "false" || b == "false" { continue }
             if !manipulable_text(a, tainted) && !manipulable_text(b, tainted) { continue }
+            // Comparing a recorded block height to the current one is the same-block idiom,
+            // not a fragile equality: `_lastCallTxs[sender] == block.number`. A timestamp is
+            // different, because a validator can nudge it, so that stays reported.
+            let left_bits = slithered.taint.Env.taint(env, u, lhs)
+            let right_bits = slithered.taint.Env.taint(env, u, rhs)
+            let both_heights = slithered.taint.has(left_bits, slithered.taint.BLOCK)
+                && slithered.taint.has(right_bits, slithered.taint.BLOCK)
+                && !slithered.taint.has(left_bits, slithered.taint.TIMESTAMP)
+                && !slithered.taint.has(right_bits, slithered.taint.TIMESTAMP)
+            if both_heights { continue }
             let whole = slithered.ast.Unit.text_of(u, id)
             if seen_name(said, whole) { continue }
             said.push(whole.clone())
@@ -2893,7 +2904,12 @@ priv fn has_modifier_like(f: slithered.ast.Func, needle: str) -> bool {
     false
 }
 
-const GUARD_WORDS: [str; 6] = ["only", "auth", "restricted", "admin", "owner", "role"]
+const GUARD_WORDS: [str; 8] = [
+    "only", "auth", "restricted", "admin", "owner", "role",
+    // `initializer` and `reinitializer` come from OpenZeppelin's Initializable, which is
+    // almost always a base in another file, so the body cannot be read.
+    "initializer", "whennotpaused",
+]
 
 /// A modifier that reads like a guard, or a sender check in the body.
 pub fn has_access_control(

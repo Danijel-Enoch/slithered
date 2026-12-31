@@ -12,6 +12,8 @@ pub const BALANCE: u32 = 64
 pub const STORAGE: u32 = 128
 pub const UNPROTECTED: u32 = 256
 pub const CALL_RETURN: u32 = 512
+/// `block.timestamp` specifically: a validator can nudge it, unlike a block height.
+pub const TIMESTAMP: u32 = 1024
 
 /// Anything an outside caller can choose.
 pub const CALLER_CHOSEN: u32 = 2 | 256
@@ -24,7 +26,8 @@ pub fn show(bits: u32) -> str {
     if has(bits, SENDER) { parts.push("msg.sender") }
     if has(bits, VALUE) { parts.push("msg.value") }
     if has(bits, ORIGIN) { parts.push("tx.origin") }
-    if has(bits, BLOCK) { parts.push("block data") }
+    if has(bits, TIMESTAMP) { parts.push("block.timestamp") }
+    if has(bits, BLOCK) && !has(bits, TIMESTAMP) { parts.push("block data") }
     if has(bits, BALANCE) { parts.push("balance") }
     if has(bits, UNPROTECTED) { parts.push("unguarded storage") }
     if has(bits, STORAGE) { parts.push("storage") }
@@ -163,6 +166,7 @@ priv fn Env.names(e: Env, xs: Vec<str>, name: str) -> bool {
 
 /// The taint a bare name carries.
 priv fn Env.of_name(e: Env, name: str) -> u32 {
+    if name == "now" { return BLOCK | TIMESTAMP }
     if name == "true" || name == "false" || name == "this" { return CONST }
     if e.vars.lookup(name.clone()) is .Some(bits) { return bits }
     if Env.names(e, e.params, name) { return PARAM }
@@ -202,6 +206,7 @@ priv fn taint_at(e: Env, u: slithered.ast.Unit, id: u64, depth: u64) -> u32 {
             if base_text == "block" {
                 // `chainid` is fixed per chain, so it is configuration rather than entropy.
                 if field == "chainid" { return CONST }
+                if field == "timestamp" { return BLOCK | TIMESTAMP }
                 return BLOCK
             }
             if field == "balance" { return BALANCE | taint_at(e, u, base, depth + 1) }
