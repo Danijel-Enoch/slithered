@@ -114,8 +114,15 @@ echidna's 4/4, and §4b of `BENCHMARKS.md` records the two bugs it exposed in sl
 (unreachable contract addresses in the argument generator, and `1e24` evaluating to zero).
 
 Still open on this axis: deployment is inferred rather than scripted (one instance per contract,
-one file), and sequence search is weaker than echidna's because arguments come from a fixed
-dictionary rather than being learned from the corpus.
+one file), and coverage is tracked per statement rather than per branch, so a bug behind a counter
+grows no coverage on the way and the corpus cannot ladder toward it.
+
+The argument dictionary that was open here is done: it mines every literal in the source and each
+one ±1, holds every deployed address and sender, and folds in the values storage is observed to
+hold as runs go by. With a matching bias — an address argument is the calling account a third of
+the time — and corpus entries being mutated whole rather than rebuilt from a prefix, the
+three-call cross-contract bug went from unreachable at short budgets to found in 169 calls at
+shipped defaults. §4b of `BENCHMARKS.md` has the before/after.
 
 ### Vyper module imports — the one known gap
 

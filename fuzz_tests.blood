@@ -281,3 +281,132 @@ test "fuzz drains a vault through a second contract that re-enters on receive" {
     assert bad.steps[1].target == "Attacker"
     assert bad.steps[1].func == "attack"
 }
+
+priv const BOUNDED: str = """
+pragma solidity 0.8.20;
+
+contract Bounded {
+    uint256 public total;
+    uint256 public constant CAP = 4242;
+
+    function add(uint256 amount) public {
+        require(amount <= CAP, "cap");
+        total += amount;
+    }
+
+    function echidna_total_small() public view returns (bool) { return total < 4242; }
+}
+"""
+
+test "the dictionary mines the constants a contract is written against" {
+    let u = slithered.parse.file("t.sol", BOUNDED)
+    let dict = Dict.of(u)
+    let cap = uint.U256.from_u64(4242)
+    let saw_cap = false
+    let saw_over = false
+    for i in 0..dict.words.len() {
+        if dict.words[i] == cap { saw_cap = true }
+        // One past the bound is where the interesting input lives.
+        if dict.words[i] == uint.U256.from_u64(4243) { saw_over = true }
+    }
+    assert saw_cap
+    assert saw_over
+}
+
+test "the dictionary starts with every deployed address" {
+    let u = slithered.parse.file("t.sol", CROSS)
+    let dict = Dict.of(u)
+    let picked = slithered.interp.deployable_contracts(u)
+    assert picked.len() == 3
+    for p in 0..picked.len() {
+        let want = slithered.interp.instance_address(picked[p])
+        let saw = false
+        for i in 0..dict.addrs.len() {
+            if dict.addrs[i] == want { saw = true }
+        }
+        assert saw
+    }
+}
+
+test "the dictionary learns a magnitude a run produced" {
+    let u = slithered.parse.file("t.sol", BOUNDED)
+    let dict = Dict.of(u)
+    let before = dict.words.len()
+    let odd = uint.U256.from_u64(4_000)
+    let saw_before = false
+    for i in 0..dict.words.len() {
+        if dict.words[i] == odd { saw_before = true }
+    }
+    assert !saw_before
+
+    let m = slithered.interp.Machine.new(true)
+    let _ = slithered.interp.deploy_all(mut m, u, "Bounded", slithered.interp.addr(1))
+    let flat = slithered.ast.Unit.flattened(u, u.contracts[0])
+    // Under the cap, so it lands in storage; not a literal anywhere, so only a run can supply it.
+    let _ = slithered.interp.call_named(
+        mut m, u, flat, "add", [odd], slithered.interp.addr(1), uint.U256.ZERO, false,
+    )?
+    Dict.learn(mut dict, m)
+    let saw_after = false
+    for i in 0..dict.words.len() {
+        if dict.words[i] == odd { saw_after = true }
+    }
+    assert dict.words.len() > before
+    assert saw_after
+}
+
+priv const THREE_CALL: str = """
+pragma solidity 0.8.20;
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) public {
+        if (amount > 1000000) { return; }
+        balanceOf[to] += amount;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public returns (bool) {
+        if (balanceOf[from] < amount) { return false; }
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+contract Escrow {
+    Token public token;
+    uint256 public held;
+
+    constructor(Token t) { token = t; }
+
+    function fund(uint256 amount) public {
+        require(token.transferFrom(msg.sender, address(this), amount), "transfer failed");
+        held += amount;
+    }
+}
+
+contract Harness {
+    Token public token;
+    Escrow public escrow;
+
+    constructor() { token = new Token(); escrow = new Escrow(token); }
+
+    function echidna_escrow_is_solvent() public view returns (bool) {
+        return token.balanceOf(address(escrow)) >= escrow.held();
+    }
+}
+"""
+
+test "fuzz reaches a bug needing three calls across three contracts" {
+    // `mint(me, n)`, then `fund(n)` as that same account, then a third party pulling the escrow's
+    // balance back out. Needs the caller as an address argument, the escrow's own address, and an
+    // amount the earlier calls established — the three things the dictionary supplies.
+    let report = fuzz_named(THREE_CALL, "Harness", 200)
+    assert report.failures.len() == 1
+    let bad = report.failures[0]
+    assert bad.property == "echidna_escrow_is_solvent"
+    assert bad.steps.len() == 3
+    assert bad.steps[2].target == "Token"
+    assert bad.steps[2].func == "transferFrom"
+}

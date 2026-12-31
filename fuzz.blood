@@ -126,7 +126,7 @@ pub fn run(
     }
     let rng = std.rand.seeded(opts.seed)
     let who = senders()
-    let pool = address_pool(u)
+    let dict = Dict.of(u)
     // Coverage-guided corpus: sequences that reached a new statement are kept and mutated,
     // which is what lets a long run of the same call reach deep states.
     let corpus: Vec<Vec<Step>> = []
@@ -136,13 +136,14 @@ pub fn run(
         if report.failures.len() > 0 && !open_properties(report, props) { break }
         let m = fresh(u, c, opts)
         let seed_steps = pick_seed(mut rng, corpus)
+        if seed_steps.len() > 0 { mutate(mut rng, u, callable, who, dict, mut seed_steps) }
         let steps: Vec<Step> = []
         loop (k: u64 = 0) {
             if k >= opts.seq_len { break }
             let step = if k < seed_steps.len() {
                 clone_step(seed_steps[k])
             } else {
-                next_step(mut rng, u, callable, who, pool, steps)
+                next_step(mut rng, u, callable, who, dict, steps)
             }
             let .Some(halt) = run_step(mut m, u, callable, step) else { continue(k + 1) }
             report.calls += 1
@@ -161,6 +162,7 @@ pub fn run(
             continue(k + 1)
         }
         slithered.interp.merge_notes(mut report.notes, m.notes)
+        Dict.learn(mut dict, m)
         if grew_coverage(mut covered, m.covered) && corpus.len() < 256 {
             corpus.push(clone_steps(steps))
         }
@@ -240,18 +242,55 @@ priv fn writes_any_state(
     false
 }
 
-/// Picks a prefix of a corpus sequence to build on, or nothing for a fresh sequence.
+/// Picks a corpus sequence to build on, or nothing for a fresh one. Most of the time the whole
+/// sequence is taken and then mutated: a prefix throws away the very steps that earned the entry
+/// its place, and once the budget is full there is no room left to append the missing call.
 priv fn pick_seed(mut rng: std.rand.Rng, corpus: Vec<Vec<Step>>) -> Vec<Step> {
     if corpus.len() == 0 { return [] }
     if std.rand.Rng.below(mut rng, 100) < 40 { return [] }
     let chosen = corpus[std.rand.Rng.below(mut rng, corpus.len())]
     if chosen.len() == 0 { return [] }
-    let keep = std.rand.Rng.below(mut rng, chosen.len()) + 1
+    let keep = if std.rand.Rng.below(mut rng, 4) == 0 {
+        std.rand.Rng.below(mut rng, chosen.len()) + 1
+    } else {
+        chosen.len()
+    }
     let out: Vec<Step> = []
     for i in 0..keep {
         out.push(clone_step(chosen[i]))
     }
     out
+}
+
+/// Changes one or two steps of a sequence taken from the corpus. This is the move that reaches a
+/// bug needing three particular calls inside a short budget: the sequence that already performs
+/// two of them is kept, and only the remaining slot is re-rolled.
+priv fn mutate(
+    mut rng: std.rand.Rng,
+    u: slithered.ast.Unit,
+    callable: Vec<Site>,
+    who: Vec<uint.U256>,
+    dict: Dict,
+    mut steps: Vec<Step>,
+) {
+    if steps.len() == 0 { return }
+    let edits = 1 + std.rand.Rng.below(mut rng, 2)
+    for e in 0..edits {
+        let at = std.rand.Rng.below(mut rng, steps.len())
+        match std.rand.Rng.below(mut rng, 4) {
+            0 => {
+                // A different call in that slot, keeping everything around it.
+                let fresh_step = next_step(mut rng, u, callable, who, dict, [])
+                steps[at] = fresh_step
+            },
+            1 => steps[at].sender = who[std.rand.Rng.below(mut rng, who.len())],
+            _ => {
+                let .Some(si) = site_of(callable, steps[at]) else { continue }
+                let flat = slithered.ast.Unit.flattened(u, u.contracts[callable[si].ci])
+                steps[at].args = gen_args(mut rng, u, dict, flat.funcs[callable[si].fi], steps[at].sender)
+            },
+        }
+    }
 }
 
 priv fn clone_step(s: Step) -> Step {
@@ -270,7 +309,7 @@ priv fn next_step(
     u: slithered.ast.Unit,
     callable: Vec<Site>,
     who: Vec<uint.U256>,
-    pool: Vec<uint.U256>,
+    dict: Dict,
     steps: Vec<Step>,
 ) -> Step {
     let repeat = steps.len() > 0 && std.rand.Rng.below(mut rng, 100) < 35
@@ -290,7 +329,7 @@ priv fn next_step(
     Step {
         target: site.contract.clone(),
         func: f.name.clone(),
-        args: gen_args(mut rng, u, pool, f),
+        args: gen_args(mut rng, u, dict, f, sender),
         sender,
         value: gen_value(mut rng, f),
     }
@@ -419,16 +458,56 @@ priv fn gen_word(mut rng: std.rand.Rng) -> uint.U256 {
     }
 }
 
-/// Every address worth passing as an argument: the senders, and the address of each contract the
-/// unit deploys. Without the latter, a call like `token.transferFrom(escrow, ...)` is unreachable
-/// — the one address that matters is the one random generation never produces.
-priv fn address_pool(u: slithered.ast.Unit) -> Vec<uint.U256> {
-    let pool = senders()
+/// Values worth passing as arguments. A purely random 256-bit draw almost never satisfies a
+/// `require`, so the generator works from a dictionary instead: every address the unit deploys,
+/// the sender accounts, every literal written in the source, and — as runs go by — the values
+/// the contracts have actually been seen to hold.
+pub struct Dict {
+    pub addrs: Vec<uint.U256>
+    pub words: Vec<uint.U256>
+}
+
+const DICT_CAP: u64 = 96
+
+/// The dictionary a unit starts with: deployed addresses, senders, and source literals.
+pub fn Dict.of(u: slithered.ast.Unit) -> Dict {
+    let addrs = senders()
     let picked = slithered.interp.deployable_contracts(u)
     for i in 0..picked.len() {
-        pool.push(slithered.interp.instance_address(picked[i]))
+        addrs.push(slithered.interp.instance_address(picked[i]))
     }
-    pool
+    let words: Vec<uint.U256> = []
+    // A constant written in the source is a bound someone meant: a cap, a fee, a decimals
+    // scale. Echidna mines these too, and they are the values `require`s are written against.
+    for i in 0..u.exprs.len() {
+        if u.exprs[i] is .Num { text } {
+            let n = slithered.interp.parse_literal(text)
+            add_word(mut words, n)
+            // The interesting input is usually just off the boundary, not on it.
+            add_word(mut words, uint.U256.wrapping_add(n, uint.U256.ONE))
+            add_word(mut words, uint.U256.wrapping_sub(n, uint.U256.ONE))
+        }
+    }
+    Dict { addrs, words }
+}
+
+/// Folds what a finished run left in storage into the dictionary. A balance that a sequence
+/// managed to create is exactly the amount a later call has to name to spend it, and no fixed
+/// dictionary can hold it — it only exists once some sequence has built it.
+pub fn Dict.learn(mut d: Dict, m: slithered.interp.Machine) {
+    let seen = slithered.interp.Machine.stored_values(m)
+    for i in 0..seen.len() {
+        add_word(mut d.words, seen[i])
+    }
+}
+
+/// Appends a value unless it is already known or the dictionary is full.
+priv fn add_word(mut words: Vec<uint.U256>, n: uint.U256) {
+    if words.len() >= DICT_CAP { return }
+    for i in 0..words.len() {
+        if words[i] == n { return }
+    }
+    words.push(n)
 }
 
 /// The address of the contract a parameter is declared as, if it is declared as one.
@@ -445,17 +524,21 @@ priv fn typed_address(u: slithered.ast.Unit, ty: str) -> Option<uint.U256> {
 priv fn gen_arg(
     mut rng: std.rand.Rng,
     u: slithered.ast.Unit,
-    pool: Vec<uint.U256>,
+    dict: Dict,
     ty: str,
+    caller: uint.U256,
 ) -> uint.U256 {
     // A parameter declared as a contract is almost always meant to be that contract.
     if typed_address(u, ty) is .Some(a) {
         if std.rand.Rng.below(mut rng, 10) < 9 { return a }
     }
     if ty.starts_with("address") || typed_address(u, ty) is .Some(_) {
+        // `mint(to, n)` followed by spending it only works when `to` is the account that spends.
+        // Naming the caller is the single most useful address a call can be handed.
+        if std.rand.Rng.below(mut rng, 3) == 0 { return caller }
         return match std.rand.Rng.below(mut rng, 8) {
             0 => uint.U256.ZERO,
-            _ => pool[std.rand.Rng.below(mut rng, pool.len())],
+            _ => dict.addrs[std.rand.Rng.below(mut rng, dict.addrs.len())],
         }
     }
     if ty.starts_with("bool") {
@@ -464,18 +547,22 @@ priv fn gen_arg(
     if ty.starts_with("uint8") {
         return uint.U256.from_u64(std.rand.Rng.below(mut rng, 256))
     }
+    if dict.words.len() > 0 && std.rand.Rng.below(mut rng, 2) == 0 {
+        return dict.words[std.rand.Rng.below(mut rng, dict.words.len())]
+    }
     gen_word(mut rng)
 }
 
 priv fn gen_args(
     mut rng: std.rand.Rng,
     u: slithered.ast.Unit,
-    pool: Vec<uint.U256>,
+    dict: Dict,
     f: slithered.ast.Func,
+    caller: uint.U256,
 ) -> Vec<uint.U256> {
     let args: Vec<uint.U256> = []
     for i in 0..f.params.len() {
-        args.push(gen_arg(mut rng, u, pool, f.params[i].ty))
+        args.push(gen_arg(mut rng, u, dict, f.params[i].ty, caller))
     }
     args
 }

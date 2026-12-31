@@ -293,6 +293,14 @@ pub fn deployable_contracts(u: slithered.ast.Unit) -> Vec<u64> {
 /// address of everything in the unit without holding a machine.
 pub fn instance_address(ci: u64) -> uint.U256 { addr(0x1000 + ci) }
 
+/// Every value currently in storage. A fuzzer uses these to learn the magnitudes a sequence has
+/// actually produced, which no fixed dictionary can predict.
+pub fn Machine.stored_values(m: Machine) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    m.store.for_each({ _key, v => out.push(v.n) })
+    out
+}
+
 /// The address a contract was deployed at, by name.
 pub fn Machine.address_of(m: Machine, name: str) -> Option<uint.U256> {
     m.addr_of.lookup(name)

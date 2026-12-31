@@ -51,6 +51,7 @@ Corpora:
 | `bench/bytecode` | 1 contract, source + runtime bytecode | does a finding survive the trip through decompilation |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
 | `bench/cross` | 4 multi-contract systems | invariants that read state from two contracts, including one only an attacker contract can break |
+| `bench/search_power.py` | the 8 fuzz cases × 20 seeds | hit rate and median calls per case, so a search change can be shown to help or be dropped |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
 
 ---
@@ -425,14 +426,16 @@ Every contract in the file is deployed at its own address with its own storage, 
 calls functions on all of them. Echidna needs `allContracts: true` for the same thing, which
 `bench/cross/echidna.yaml` sets, so the comparison is like-for-like.
 
+Both tools run at their shipped defaults — echidna's 50,000-call test limit, slithered's 200
+sequences of up to 100 calls — and the call counts are printed so the budgets stay visible.
+
 ```
-case                    expect |   echidna    secs |  slithered    secs  calls
---------------------------------------------------------------------------------
-SolventVault               bug |     FOUND    1.93 |      FOUND    0.00      2
-ReentrantDrain             bug |     FOUND    3.11 |      FOUND    0.01    128
-OpenAllowance              bug |     FOUND    5.82 |      FOUND    0.04   9840
-                               |                   | needed --runs 3000 --seq 5
-SafeEscrow               clean |     clean    3.24 |      clean    0.06  15000
+case                    expect |   echidna    secs   calls |  slithered    secs  calls
+------------------------------------------------------------------------------------------
+SolventVault               bug |     FOUND    2.03   50000 |      FOUND    0.00      2
+ReentrantDrain             bug |     FOUND    2.46   50000 |      FOUND    0.01     25
+OpenAllowance              bug |     FOUND    4.52   50000 |      FOUND    0.02    169
+SafeEscrow               clean |     clean    3.65   50000 |      clean    0.08  20000
 
 correct verdicts — echidna 4/4, slithered 4/4
 ```
@@ -481,13 +484,54 @@ An argument-reuse heuristic was also tried — draw an argument from values seen
 sequence, so one amount threads through mint, deposit and withdraw. It made `OpenAllowance`
 *harder* to find, by displacing the targeted address and small-integer draws, and was removed.
 
+### The search, and a benchmark that was measuring itself
+
+An earlier version of this harness pinned slithered to `--seq 4` and reported that `OpenAllowance`
+needed `--runs 3000 --seq 5` where echidna found it at its default limit. That comparison was
+**2,000 slithered calls against 50,000 echidna ones**. Echidna's `--test-limit` counts calls;
+`--runs` counts sequences. At the shipped defaults slithered already found the bug every time.
+
+The claim was wrong, but looking into it exposed a real weakness: arguments were drawn from a
+fixed ten-way dictionary plus the deployed addresses, and nothing about a run fed back into the
+next one. Three changes, each kept only because `bench/search_power.py` showed it move:
+
+| change | why |
+|---|---|
+| a dictionary mined from the source | every literal in the file and each one ±1 — the bound someone wrote a `require` against, and the value just past it |
+| the dictionary learns from runs | the values storage is observed to hold are folded in after each run, so an amount that exists only because an earlier call created it can be named by a later one. This is the part no fixed dictionary can hold |
+| an address argument is the caller a third of the time | `mint(me, n)` and then spending it is the commonest useful pair in token code, and it needs one argument to equal the account making the next call |
+| corpus entries are mutated whole | a prefix throws away the steps that earned the entry its place, and once the budget is full there is no room to append the missing call. Taking the whole sequence and re-rolling one slot is what reaches a three-call bug inside a short budget |
+
+Measured over 15 seeds on `OpenAllowance`, before and after:
+
+```
+budget                before   after
+-------------------------------------
+--seq 4  --runs 12500   0/15    6/15
+--seq 6  --runs 4000    2/15    6/15
+--seq 8  --runs 2000    0/15    8/15
+--seq 8  --runs 6250    7/15   10/15
+```
+
+At shipped defaults the median calls to the bug fell from 960 to 169, and `bench/fuzz/Counter.sol`
+went from 18/20 to 19/20. `bench/search_power.py` prints the hit rate over N seeds and is part of
+`run_all.sh`, so a search change that does not move it is not worth keeping.
+
+Two things were tried and **removed** for failing that test: drawing an argument from values used
+earlier in the same sequence (it displaced the targeted address and small-integer draws, making
+`OpenAllowance` harder), and biasing corpus selection toward recent entries (worse at two of the
+four budgets).
+
 ### Where echidna is still ahead
 
-`OpenAllowance` needs `--runs 3000 --seq 5` from slithered where echidna finds it at its default
-test limit. Echidna learns its argument dictionary from the corpus and from constants in the
-code; slithered draws from a fixed dictionary plus the deployed addresses. That is a search-quality
-gap, not an engine one — `slithered prove` finds the same violation immediately once the sequence
-is written down as a `check_` function.
+Coverage is tracked per statement. A bug behind a counter — seventeen `bump()` calls with no
+`reset()` — grows no new coverage on the way, so the corpus cannot ladder toward it and the search
+falls back on the repeat bias; `bench/fuzz/Counter.sol` lands 19 times in 20 rather than 20.
+Echidna measures coverage the same way and does not find that case at all, but per-branch or
+per-state coverage would make it certain rather than likely.
+
+Short sequence budgets are also still weak: `--seq 4` finds `OpenAllowance` about a third of the
+time even with a large `--runs`, because four slots barely hold a three-call bug.
 
 ---
 
@@ -733,6 +777,10 @@ State these alongside the numbers:
   cannot be expressed.
 - **Gas is not metered.** `transfer`/`send` are modelled as unable to call back and a low-level
   `call` as able to; nothing finer. A receiver that reverts on 2300 gas is not modelled.
+- **Fuzz coverage is per statement.** A bug reached only by repeating one call grows no coverage
+  on the way, so corpus guidance cannot help and the search relies on the repeat bias.
+- **`bench/search_power.py` is 20 seeds per case.** A hit rate of 1.00 there means twenty seeds
+  found it, not that the search is reliable in general.
 - **`int256` is treated as unsigned** throughout the executing modes.
 - **The mutation corpus is written by the same author as the tool.** 1.00 robustness means
   every relocation *that was thought of* is caught. It is a regression gate against the specific

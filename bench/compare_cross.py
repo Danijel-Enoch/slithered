@@ -13,18 +13,20 @@ import json, os, re, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 BIN = os.path.join(ROOT, "slithered")
+# Each tool runs at its own shipped default, and the call counts are printed so the budgets are
+# visible: echidna's default test limit is 50,000 calls, slithered's default is 200 sequences of
+# up to 100 calls. Pinning slithered to a short `--seq` was how an earlier version of this harness
+# produced a 2,000-call budget against echidna's 50,000 and then called the gap a weakness.
 LIMIT = int(os.environ.get("TEST_LIMIT", "50000"))
-RUNS = int(os.environ.get("RUNS", "500"))
 
-# path, contract, should_fail, (runs, seq), why
 CASES = [
-    ("cross/SolventVault.sol",  "Harness", True,  (RUNS, 4),
+    ("cross/SolventVault.sol",  "Harness", True,
      "an unchecked transferFrom credits a depositor who sent nothing"),
-    ("cross/ReentrantDrain.sol","Harness", True,  (RUNS, 4),
+    ("cross/ReentrantDrain.sol","Harness", True,
      "an attacker contract re-enters on receive and is paid twice"),
-    ("cross/OpenAllowance.sol", "Harness", True,  (3000, 5),
+    ("cross/OpenAllowance.sol", "Harness", True,
      "a third party drains the escrow through a token with no allowance check"),
-    ("cross/SafeEscrow.sol",    "Harness", False, (3000, 5),
+    ("cross/SafeEscrow.sol",    "Harness", False,
      "the same shape done correctly — must stay clean"),
 ]
 
@@ -41,12 +43,13 @@ have_echidna = subprocess.run(["which", "echidna"], capture_output=True).returnc
 if not have_echidna:
     print("echidna not on PATH — running slithered only")
 
-print(f"{'case':<22} {'expect':>7} | {'echidna':>9} {'secs':>7} | {'slithered':>10} {'secs':>7} {'calls':>6}")
-print("-" * 80)
+print(f"{'case':<22} {'expect':>7} | {'echidna':>9} {'secs':>7} {'calls':>7} | "
+      f"{'slithered':>10} {'secs':>7} {'calls':>6}")
+print("-" * 90)
 
 e_right = s_right = 0
 wrong = []
-for rel, contract, should_fail, budget, _why in CASES:
+for rel, contract, should_fail, _why in CASES:
     path = os.path.join("bench", rel)
     if have_echidna:
         p, t_e = timed(["echidna", path, "--contract", contract, "--config", CONFIG,
@@ -59,9 +62,8 @@ for rel, contract, should_fail, budget, _why in CASES:
     else:
         t_e, e_verdict = 0.0, "-"
 
-    runs, seq = budget
-    p2, t_s = timed([BIN, "fuzz", path, "--contract", contract, "--runs", str(runs),
-                     "--seq", str(seq), "--no-assertions", "--json"])
+    p2, t_s = timed([BIN, "fuzz", path, "--contract", contract,
+                     "--no-assertions", "--json"])
     s_failed, s_calls = False, 0
     for line in p2.stdout.splitlines():
         line = line.strip()
@@ -81,13 +83,11 @@ for rel, contract, should_fail, budget, _why in CASES:
     flag = ""
     if have_echidna and (e_verdict == "clean") and should_fail:
         flag = "   <- echidna missed it"
-    print(f"{name:<22} {expect:>7} | {e_verdict:>9} {t_e:>7.2f} | "
+    print(f"{name:<22} {expect:>7} | {e_verdict:>9} {t_e:>7.2f} {LIMIT:>7} | "
           f"{s_verdict:>10} {t_s:>7.2f} {s_calls:>6}{flag}")
-    if should_fail and s_verdict == "FOUND" and runs > RUNS:
-        print(f"{'':<22} {'':>7} | {'':>9} {'':>7} | needed --runs {runs} --seq {seq}")
 
 print()
-for rel, _c, _f, _b, why in CASES:
+for rel, _c, _f, why in CASES:
     print(f"  {os.path.basename(rel):<26} {why}")
 print()
 if have_echidna:

@@ -63,6 +63,10 @@ echo "=============================================================="
 python3 bench/compare_cross.py
 
 echo
+echo "--- search power: hit rate over 20 seeds at shipped defaults ---"
+python3 bench/search_power.py 200 100 20
+
+echo
 echo "=============================================================="
 echo " 4. prove vs halmos"
 echo "=============================================================="

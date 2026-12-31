@@ -132,10 +132,23 @@ property failed: echidna_balance_under_1000
     Token.backdoor(1) from 1
 ```
 
+Arguments come from a dictionary rather than from uniform 256-bit noise, because a random word
+almost never satisfies a `require`. It holds every literal written in the source and each one
+±1 (the bound someone meant, and the value just past it), every deployed contract's address, the
+sender accounts, and — as runs go by — the values the contracts have actually been seen to hold,
+so an amount that only exists because an earlier call created it can be named by a later one. An
+address argument is the calling account a third of the time, which is what makes `mint(me, n)`
+followed by spending it a reachable pair.
+
 Each run deploys the contract fresh, sends a random sequence of transactions from three addresses,
 and checks every property after each one. A failing sequence is then shrunk — steps are dropped and
 arguments driven toward zero — until the shortest sequence that still breaks the property is left.
 Reverted transactions roll storage and balances back, as a real transaction would.
+
+Sequences that reach a statement nothing else has reached are kept, and later runs take one of
+them *whole* and change a step or two — a different call in one slot, a different sender, fresh
+arguments. Rebuilding from a prefix instead throws away the steps that earned the sequence its
+place, and once the budget is full there is no room left to append the call that is missing.
 
 ### Invariants across contracts
 
@@ -301,9 +314,15 @@ Worth knowing before you trust a green result:
   anything typed as one of them — a state variable or a constructor parameter — is wired to that
   instance. There is no way to deploy two of the same contract, or to deploy contracts from
   separate files together.
-- **Sequence search is weaker than echidna's.** `bench/cross/OpenAllowance.sol` needs
-  `--runs 3000 --seq 5` where echidna finds it at its default limit. Argument values are drawn
-  from a fixed dictionary plus the deployed addresses; they are not learned from the corpus.
+- **Short `--seq` budgets are weak.** A bug needing three particular calls is reliably found at
+  the default `--seq 100`, and at `--seq 16` and above for the same number of calls, but
+  `--seq 4` finds `bench/cross/OpenAllowance.sol` in only about a third of runs. Measure with
+  `python3 bench/search_power.py <runs> <seq> <seeds>`.
+- **Coverage is per statement, not per branch or per state.** A bug behind a counter — seventeen
+  `bump()` calls in a row with no `reset()` — grows no new coverage on the way, so the corpus
+  cannot ladder toward it and the search falls back on the repeat bias. That case
+  (`bench/fuzz/Counter.sol`) lands 19 times out of 20 at default settings; echidna does not
+  find it at all.
 
 ## License
 
