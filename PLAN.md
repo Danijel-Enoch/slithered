@@ -114,8 +114,14 @@ echidna's 4/4, and §4b of `BENCHMARKS.md` records the two bugs it exposed in sl
 (unreachable contract addresses in the argument generator, and `1e24` evaluating to zero).
 
 Still open on this axis: deployment is inferred rather than scripted (one instance per contract,
-one file), and coverage is tracked per statement rather than per branch, so a bug behind a counter
-grows no coverage on the way and the corpus cannot ladder toward it.
+one file).
+
+Coverage saturation is closed. A sequence now also earns a corpus place by leaving the contracts
+in a configuration of populated slots nothing has produced before, and sequence shape is drawn
+per sequence so one in four runs is nearly monotone. All eight fuzz cases are found by 200 of 200
+seeds at shipped defaults, `Counter` included — it was 19/20. A per-comparison-site ladder was
+built for this and measured *worse*; §4b of `BENCHMARKS.md` records it alongside four other
+reverted attempts.
 
 The argument dictionary that was open here is done: it mines every literal in the source and each
 one ±1, holds every deployed address and sender, and folds in the values storage is observed to

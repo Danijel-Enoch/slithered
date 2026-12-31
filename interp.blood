@@ -293,6 +293,23 @@ pub fn deployable_contracts(u: slithered.ast.Unit) -> Vec<u64> {
 /// address of everything in the unit without holding a machine.
 pub fn instance_address(ci: u64) -> uint.U256 { addr(0x1000 + ci) }
 
+/// A fingerprint of which storage slots hold something, order-independent.
+///
+/// Statement coverage saturates within a few dozen runs, after which a corpus keyed on it stops
+/// taking anything new and the search falls back on a frozen seed pool. Which slots are populated
+/// keeps changing long after that, and it is the thing a sequence has to achieve before a later
+/// call can exploit it.
+pub fn Machine.state_shape(m: Machine) -> u64 {
+    let acc: u64 = 0
+    m.store.for_each({ key, v =>
+        if !uint.U256.is_zero(v.n) {
+            // Order-independent: a sum folds the same whichever way the map is walked.
+            acc = acc.wrapping_add(hash_text(key).to_u64_wrapping())
+        }
+    })
+    acc
+}
+
 /// Every value currently in storage. A fuzzer uses these to learn the magnitudes a sequence has
 /// actually produced, which no fixed dictionary can predict.
 pub fn Machine.stored_values(m: Machine) -> Vec<uint.U256> {

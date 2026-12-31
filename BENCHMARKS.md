@@ -51,7 +51,7 @@ Corpora:
 | `bench/bytecode` | 1 contract, source + runtime bytecode | does a finding survive the trip through decompilation |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
 | `bench/cross` | 4 multi-contract systems | invariants that read state from two contracts, including one only an attacker contract can break |
-| `bench/search_power.py` | the 8 fuzz cases × 20 seeds | hit rate and median calls per case, so a search change can be shown to help or be dropped |
+| `bench/search_power.py` | the 8 fuzz cases × 200 seeds | hit rate and median calls per case, so a search change can be shown to help or be dropped |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
 
 ---
@@ -513,25 +513,72 @@ budget                before   after
 --seq 8  --runs 6250    7/15   10/15
 ```
 
-At shipped defaults the median calls to the bug fell from 960 to 169, and `bench/fuzz/Counter.sol`
-went from 18/20 to 19/20. `bench/search_power.py` prints the hit rate over N seeds and is part of
+`bench/search_power.py` prints the hit rate and median calls over N seeds and is part of
 `run_all.sh`, so a search change that does not move it is not worth keeping.
 
-Two things were tried and **removed** for failing that test: drawing an argument from values used
-earlier in the same sequence (it displaced the targeted address and small-integer draws, making
-`OpenAllowance` harder), and biasing corpus selection toward recent entries (worse at two of the
-four budgets).
+### Two more signals, after coverage stops saying anything
 
-### Where echidna is still ahead
+Statement coverage saturates within a few dozen runs. A corpus keyed on it then stops accepting
+anything and the search spends the rest of its budget re-seeding from whatever the first runs
+happened to find. Two signals keep it alive:
 
-Coverage is tracked per statement. A bug behind a counter — seventeen `bump()` calls with no
-`reset()` — grows no new coverage on the way, so the corpus cannot ladder toward it and the search
-falls back on the repeat bias; `bench/fuzz/Counter.sol` lands 19 times in 20 rather than 20.
-Echidna measures coverage the same way and does not find that case at all, but per-branch or
-per-state coverage would make it certain rather than likely.
+| change | why |
+|---|---|
+| **sequence shape is drawn per sequence** | how often a sequence repeats its previous call is drawn from four rates instead of fixed at 35%. One in four is nearly monotone, which is the only way `if (counter == 17)` is reached — none of the sixteen calls on the way covers a new statement, so no corpus can ladder toward it. The other three vary, which is what a bug needing several *different* calls wants. One rate in the middle serves neither |
+| **state-shape novelty** | a sequence is also kept when it leaves the contracts with a set of populated slots nothing has produced before. Magnitudes are deliberately ignored — the shape, not the amount, is what a later call needs in place. When the pool is full a new entry replaces a random one rather than being dropped |
+| **only the earning prefix is stored** | a corpus entry is truncated at the last step that reached somewhere new. The padding after it is what makes a short budget unwinnable: a four-step entry leaves no slot for the call it is still missing |
+| **mutate only a full-budget seed** | if the seed is shorter than `--seq`, the fresh tail supplies the variation and the prefix stays intact. Disturbing it as well measured worse at every budget |
+| **prefer a call the sequence lacks** | when replacing a step, retry a few times for a call not already in the sequence. The call a multi-step bug is missing is by definition the absent one |
 
-Short sequence budgets are also still weak: `--seq 4` finds `OpenAllowance` about a third of the
-time even with a large `--runs`, because four slots barely hold a three-call bug.
+At the shipped defaults, over **200 seeds**:
+
+```
+case                 want  hit rate  median calls  verdict
+------------------------------------------------------------
+OpenAllowance         bug      1.00           458       ok
+SolventVault          bug      1.00             3       ok
+ReentrantDrain        bug      1.00            33       ok
+SafeEscrow          clean      0.00             0       ok
+TokenHole             bug      1.00            16       ok
+Counter               bug      1.00           262       ok
+Overflow              bug      1.00             1       ok
+SafeVault           clean      0.00             0       ok
+
+not solid at this budget: none
+```
+
+Median calls to the bug, across the whole run of changes:
+
+| case | before any of this | after the dictionary | now |
+|---|---|---|---|
+| `OpenAllowance` | 960 | 645 | **458** |
+| `Counter` | 3271 (19/20 seeds) | 3271 (19/20) | **262 (200/200)** |
+
+On a four-call budget — one spare slot for a three-call bug — `OpenAllowance` went from 0/25 to
+38/50. `Counter` is reported as `needs seq>=17` there rather than as a failure: seventeen `bump()`
+calls cannot fit in four slots, and a harness that scores an impossible budget as a loss is
+measuring itself again.
+
+### Changes that were measured and thrown away
+
+Five, kept here because the measurements are the point:
+
+| tried | result |
+|---|---|
+| draw an argument from values used earlier in the same sequence | displaced the targeted address and small-integer draws; `OpenAllowance` got *harder* |
+| bias corpus selection toward recent entries | worse at two of four budgets |
+| a per-comparison-site ladder — keep the sequence that came closest to flipping each comparison, using the gap between its two sides as a progress signal | the obvious answer to "statement coverage says nothing about a counter", and it does not work: 39/40 either way on `Counter`, and `OpenAllowance`'s median rose from 645 to 792. Appending a rung per improvement drowns the best sequence in its own ancestors; keeping one rung per site and replacing it was no better |
+| draw senders and deployed contracts evenly rather than uniformly from one list | `OpenAllowance` median 449 → 753 |
+| mutate a short seed anyway, at 1/4, 1/8 and 1/16 | lifted the four-call rate but pushed the default median from 384 to ~700 at every rate, and the four-call gain was inside the noise |
+
+### What is still weaker
+
+A very short `--seq` is likely rather than certain: 38 seeds in 50 on `OpenAllowance` at `--seq 4`.
+Four slots hold a three-call bug with one to spare, and nothing in the search targets that
+squeeze specifically.
+
+Sequence shape is drawn from four fixed rates rather than adapted to the contract. A program that
+wants some other shape gets no help beyond those four, and there is no feedback loop that notices.
 
 ---
 
@@ -777,10 +824,11 @@ State these alongside the numbers:
   cannot be expressed.
 - **Gas is not metered.** `transfer`/`send` are modelled as unable to call back and a low-level
   `call` as able to; nothing finer. A receiver that reverts on 2300 gas is not modelled.
-- **Fuzz coverage is per statement.** A bug reached only by repeating one call grows no coverage
-  on the way, so corpus guidance cannot help and the search relies on the repeat bias.
-- **`bench/search_power.py` is 20 seeds per case.** A hit rate of 1.00 there means twenty seeds
-  found it, not that the search is reliable in general.
+- **`bench/search_power.py` is 200 seeds per case.** A hit rate of 1.00 means two hundred seeds
+  found it at that budget, not that the search is reliable on code unlike these eight cases.
+- **The search was tuned against eight cases.** Four rates and a handful of probabilities were
+  chosen by measuring on them. The reverted-changes table above shows how readily a plausible
+  idea fails that test, which cuts both ways: the kept changes are only known to help *here*.
 - **`int256` is treated as unsigned** throughout the executing modes.
 - **The mutation corpus is written by the same author as the tool.** 1.00 robustness means
   every relocation *that was thought of* is caught. It is a regression gate against the specific

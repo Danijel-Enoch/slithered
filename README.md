@@ -140,15 +140,27 @@ so an amount that only exists because an earlier call created it can be named by
 address argument is the calling account a third of the time, which is what makes `mint(me, n)`
 followed by spending it a reachable pair.
 
+How often a sequence repeats its previous call is drawn per sequence rather than fixed. One
+sequence in four is nearly monotone, which is the only way a guard like `if (counter == 17)` is
+ever reached — nothing on the way to it covers a new statement, so no amount of corpus guidance
+helps. The other three vary their calls, which is what a bug needing several *different* calls
+wants. A single rate in the middle serves neither.
+
 Each run deploys the contract fresh, sends a random sequence of transactions from three addresses,
 and checks every property after each one. A failing sequence is then shrunk — steps are dropped and
 arguments driven toward zero — until the shortest sequence that still breaks the property is left.
 Reverted transactions roll storage and balances back, as a real transaction would.
 
-Sequences that reach a statement nothing else has reached are kept, and later runs take one of
-them *whole* and change a step or two — a different call in one slot, a different sender, fresh
-arguments. Rebuilding from a prefix instead throws away the steps that earned the sequence its
-place, and once the budget is full there is no room left to append the call that is missing.
+A sequence is kept when it reaches a statement nothing else has reached, **or** when it leaves
+the contracts with a set of populated storage slots no run has produced before. The second signal
+is what keeps the corpus learning: statement coverage saturates within a few dozen runs, and a
+pool keyed on it alone then freezes around whatever the first runs happened to find. When the
+pool is full a new entry replaces a random one rather than being dropped, for the same reason.
+
+Only the prefix that earned a sequence its place is stored — the padding after it is what makes a
+short budget unwinnable, because a four-step entry leaves no slot for the call it is still
+missing. Later runs take an entry and fill the remaining slots fresh; an entry that already fills
+the budget instead has a step or two changed, preferring a call the sequence does not yet make.
 
 ### Invariants across contracts
 
@@ -314,15 +326,13 @@ Worth knowing before you trust a green result:
   anything typed as one of them — a state variable or a constructor parameter — is wired to that
   instance. There is no way to deploy two of the same contract, or to deploy contracts from
   separate files together.
-- **Short `--seq` budgets are weak.** A bug needing three particular calls is reliably found at
-  the default `--seq 100`, and at `--seq 16` and above for the same number of calls, but
-  `--seq 4` finds `bench/cross/OpenAllowance.sol` in only about a third of runs. Measure with
-  `python3 bench/search_power.py <runs> <seq> <seeds>`.
-- **Coverage is per statement, not per branch or per state.** A bug behind a counter — seventeen
-  `bump()` calls in a row with no `reset()` — grows no new coverage on the way, so the corpus
-  cannot ladder toward it and the search falls back on the repeat bias. That case
-  (`bench/fuzz/Counter.sol`) lands 19 times out of 20 at default settings; echidna does not
-  find it at all.
+- **A very short `--seq` is still only likely, not certain.** Every fuzz case is found by all 200
+  seeds at the shipped defaults. Squeezed to `--seq 4` — one spare slot for a bug that needs
+  three particular calls — `bench/cross/OpenAllowance.sol` is found by 38 seeds in 50. Measure any
+  budget with `python3 bench/search_power.py <runs> <seq> <seeds>`.
+- **Sequence shape is drawn, not steered.** How often a sequence repeats its previous call is
+  picked per sequence from four fixed rates. It is not adapted to the contract, so a program
+  wanting some other shape gets no help beyond the four.
 
 ## License
 

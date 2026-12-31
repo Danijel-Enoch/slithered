@@ -131,24 +131,39 @@ pub fn run(
     // which is what lets a long run of the same call reach deep states.
     let corpus: Vec<Vec<Step>> = []
     let covered: Set<u64> = []
+    let shapes: Set<u64> = []
     loop (run_idx: u64 = 0) {
         if run_idx >= opts.runs { break }
         if report.failures.len() > 0 && !open_properties(report, props) { break }
         let m = fresh(u, c, opts)
+        let streakiness = draw_streakiness(mut rng)
         let seed_steps = pick_seed(mut rng, corpus)
-        if seed_steps.len() > 0 { mutate(mut rng, u, callable, who, dict, mut seed_steps) }
+        // Only disturb the seed when it already fills the budget. If there is room left, the
+        // fresh tail supplies the variation and the prefix that earned its place stays intact.
+        if seed_steps.len() >= opts.seq_len {
+            mutate(mut rng, u, callable, who, dict, mut seed_steps)
+        }
         let steps: Vec<Step> = []
+        // The index after which this run last reached somewhere new. Everything past it is
+        // padding, and storing the padding is what makes a short budget unwinnable: a four-step
+        // entry leaves no slot for the call it is still missing.
+        let last_gain: u64 = 0
+        let seen_before: u64 = 0
         loop (k: u64 = 0) {
             if k >= opts.seq_len { break }
             let step = if k < seed_steps.len() {
                 clone_step(seed_steps[k])
             } else {
-                next_step(mut rng, u, callable, who, dict, steps)
+                next_step(mut rng, u, callable, who, dict, streakiness, steps)
             }
             let .Some(halt) = run_step(mut m, u, callable, step) else { continue(k + 1) }
             report.calls += 1
             let called = step.func.clone()
             steps.push(step)
+            if m.covered.len() > seen_before {
+                seen_before = m.covered.len()
+                last_gain = steps.len()
+            }
             if opts.assertion_mode && halt is .Panic {
                 record(mut report, u, c, opts, steps, called, .Assertion, m.reason)
                 break
@@ -163,8 +178,13 @@ pub fn run(
         }
         slithered.interp.merge_notes(mut report.notes, m.notes)
         Dict.learn(mut dict, m)
-        if grew_coverage(mut covered, m.covered) && corpus.len() < 256 {
-            corpus.push(clone_steps(steps))
+        // Either reaching a new statement or leaving the contracts in a configuration of
+        // populated slots nothing has produced before earns a place. The second signal is what
+        // keeps the pool growing after coverage saturates, which it does within a few dozen runs.
+        let fresh_code = grew_coverage(mut covered, m.covered)
+        let fresh_state = shapes.insert(slithered.interp.Machine.state_shape(m))
+        if fresh_code || fresh_state {
+            admit(mut corpus, mut rng, clone_prefix(steps, last_gain))
         }
         report.runs += 1
         continue(run_idx + 1)
@@ -215,6 +235,27 @@ priv fn run_step(
     .Some(slithered.interp.invoke(
         mut m, u, flat, flat.funcs[site.fi], step.args, step.sender, step.value, false,
     ))
+}
+
+/// A fresh step, retried a few times for one whose call the sequence does not already contain.
+priv fn absent_step(
+    mut rng: std.rand.Rng,
+    u: slithered.ast.Unit,
+    callable: Vec<Site>,
+    who: Vec<uint.U256>,
+    dict: Dict,
+    steps: Vec<Step>,
+) -> Step {
+    let best = next_step(mut rng, u, callable, who, dict, 35, [])
+    for tries in 0..3 {
+        let present = false
+        for i in 0..steps.len() {
+            if steps[i].target == best.target && steps[i].func == best.func { present = true }
+        }
+        if !present { return best }
+        best = next_step(mut rng, u, callable, who, dict, 35, [])
+    }
+    best
 }
 
 /// The site a step names, if the system still has it.
@@ -279,8 +320,10 @@ priv fn mutate(
         let at = std.rand.Rng.below(mut rng, steps.len())
         match std.rand.Rng.below(mut rng, 4) {
             0 => {
-                // A different call in that slot, keeping everything around it.
-                let fresh_step = next_step(mut rng, u, callable, who, dict, [])
+                // A different call in that slot, keeping everything around it, and preferring one
+                // the sequence does not already make: the call a multi-step bug is missing is by
+                // definition the one that is not there yet.
+                let fresh_step = absent_step(mut rng, u, callable, who, dict, steps)
                 steps[at] = fresh_step
             },
             1 => steps[at].sender = who[std.rand.Rng.below(mut rng, who.len())],
@@ -304,15 +347,36 @@ priv fn clone_step(s: Step) -> Step {
 }
 
 /// Picks the next call, with a bias toward repeating the last one so streaks happen.
+/// How often a sequence repeats its previous call, drawn once per sequence.
+///
+/// A fixed rate cannot serve both shapes of bug. A guard behind a counter needs one call made
+/// seventeen times with nothing in between, and at a middling rate the other calls keep breaking
+/// the run; a bug needing three *different* calls needs variety, and a high rate starves it.
+/// Drawing the rate per sequence means some sequences are nearly monotone and others are not,
+/// instead of every sequence being equally bad at both.
+priv fn draw_streakiness(mut rng: std.rand.Rng) -> u64 {
+    // Three sequences in four vary their calls, which is what a bug needing several *different*
+    // calls wants; the fourth is nearly monotone, which is the only way a guard behind a counter
+    // is ever reached. The four rates were chosen by measuring with bench/search_power.py, not by
+    // taste — a uniform draw, a wider spread and a jittered version of this one all did worse.
+    match std.rand.Rng.below(mut rng, 4) {
+        0 => 15,
+        1 => 25,
+        2 => 40,
+        _ => 90,
+    }
+}
+
 priv fn next_step(
     mut rng: std.rand.Rng,
     u: slithered.ast.Unit,
     callable: Vec<Site>,
     who: Vec<uint.U256>,
     dict: Dict,
+    streakiness: u64,
     steps: Vec<Step>,
 ) -> Step {
-    let repeat = steps.len() > 0 && std.rand.Rng.below(mut rng, 100) < 35
+    let repeat = steps.len() > 0 && std.rand.Rng.below(mut rng, 100) < streakiness
     let pick = if repeat {
         site_of(callable, steps[steps.len() - 1]) ?? std.rand.Rng.below(mut rng, callable.len())
     } else {
@@ -578,6 +642,26 @@ priv fn gen_value(mut rng: std.rand.Rng, f: slithered.ast.Func) -> uint.U256 {
 }
 
 // --------------------------------------------------------------- shrinking
+
+/// Adds a sequence to the corpus, replacing a random entry once it is full. A pool that simply
+/// stops accepting at its cap freezes around whatever the first runs happened to find.
+priv fn admit(mut corpus: Vec<Vec<Step>>, mut rng: std.rand.Rng, move entry: Vec<Step>) {
+    if corpus.len() < 256 {
+        corpus.push(entry)
+        return
+    }
+    corpus[std.rand.Rng.below(mut rng, corpus.len())] = entry
+}
+
+/// The first `upto` steps of a sequence, which is as much of it as earned its place.
+priv fn clone_prefix(steps: Vec<Step>, upto: u64) -> Vec<Step> {
+    let keep = std.num.min(std.num.max(upto, 1), steps.len())
+    let out: Vec<Step> = []
+    for i in 0..keep {
+        out.push(clone_step(steps[i]))
+    }
+    out
+}
 
 priv fn clone_steps(steps: Vec<Step>) -> Vec<Step> {
     let out: Vec<Step> = []

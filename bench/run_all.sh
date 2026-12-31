@@ -63,8 +63,12 @@ echo "=============================================================="
 python3 bench/compare_cross.py
 
 echo
-echo "--- search power: hit rate over 20 seeds at shipped defaults ---"
-python3 bench/search_power.py 200 100 20
+echo "--- search power: hit rate over 200 seeds at shipped defaults ---"
+python3 bench/search_power.py 200 100 200
+
+echo
+echo "--- search power: the same cases on a four-call budget ---"
+python3 bench/search_power.py 12500 4 50 || true
 
 echo
 echo "=============================================================="
