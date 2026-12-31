@@ -356,3 +356,147 @@ contract C {
 """)
     assert has_rule(names, "msg-value-in-nonpayable")
 }
+
+// --- Group A: patterns drawn from incident classes, reachable now that flow is tracked. ---
+
+test "an oracle answer used without a freshness check is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+interface IFeed { function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80); }
+contract C {
+    IFeed public feed;
+    function price() external view returns (int256) {
+        (, int256 answer, , , ) = feed.latestRoundData();
+        return answer;
+    }
+}
+""")
+    assert has_rule(bad, "unchecked-oracle-staleness")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+interface IFeed { function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80); }
+contract C {
+    IFeed public feed;
+    function price() external view returns (int256) {
+        (uint80 roundId, int256 answer, , uint256 updatedAt, uint80 answeredInRound) = feed.latestRoundData();
+        require(updatedAt > block.timestamp - 3600, "stale");
+        require(answeredInRound >= roundId, "round");
+        return answer;
+    }
+}
+""")
+    assert !has_rule(good, "unchecked-oracle-staleness")
+}
+
+test "a spot pool reserve used as a price is reported" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+interface IPair { function getReserves() external view returns (uint112, uint112, uint32); }
+contract C {
+    IPair public pair;
+    function price() external view returns (uint256) {
+        (uint112 a, uint112 b, ) = pair.getReserves();
+        return uint256(a) / uint256(b);
+    }
+}
+""")
+    assert has_rule(names, "spot-price-oracle")
+}
+
+test "a swap with no minimum output is reported" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+interface IRouter {
+    function swapExactTokensForTokens(uint256 a, uint256 min, address[] calldata p, address to, uint256 d) external;
+}
+contract C {
+    IRouter public router;
+    function dump(uint256 amount, address[] calldata path) external {
+        router.swapExactTokensForTokens(amount, 0, path, msg.sender, block.timestamp);
+    }
+}
+""")
+    assert has_rule(names, "missing-slippage-guard")
+}
+
+test "a narrowing cast of an unbounded value is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint128 public packed;
+    function store(uint256 amount) external { packed = uint128(amount); }
+}
+""")
+    assert has_rule(bad, "unsafe-downcast")
+    // A bound before the cast is the fix.
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint128 public packed;
+    function store(uint256 amount) external {
+        require(amount < 2 ** 128, "too big");
+        packed = uint128(amount);
+    }
+}
+""")
+    assert !has_rule(good, "unsafe-downcast")
+}
+
+test "crediting the requested amount rather than the received is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+interface IERC20 { function transferFrom(address f, address t, uint256 a) external returns (bool); }
+contract C {
+    IERC20 public token;
+    mapping(address => uint256) public deposits;
+    function deposit(uint256 amount) external {
+        require(token.transferFrom(msg.sender, address(this), amount), "pull");
+        deposits[msg.sender] += amount;
+    }
+}
+""")
+    assert has_rule(bad, "fee-on-transfer-accounting")
+    // Measuring the delta is the fix.
+    let good = rules_of("""
+pragma solidity 0.8.20;
+interface IERC20 {
+    function transferFrom(address f, address t, uint256 a) external returns (bool);
+    function balanceOf(address who) external view returns (uint256);
+}
+contract C {
+    IERC20 public token;
+    mapping(address => uint256) public deposits;
+    function deposit(uint256 amount) external {
+        uint256 before = token.balanceOf(address(this));
+        require(token.transferFrom(msg.sender, address(this), amount), "pull");
+        deposits[msg.sender] += token.balanceOf(address(this)) - before;
+    }
+}
+""")
+    assert !has_rule(good, "fee-on-transfer-accounting")
+}
+
+test "an unchecked ecrecover result is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => bool) public signer;
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s) external view returns (bool) {
+        return signer[ecrecover(h, v, r, s)];
+    }
+}
+""")
+    assert has_rule(bad, "ecrecover-zero-address")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => bool) public signer;
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s) external view returns (bool) {
+        address who = ecrecover(h, v, r, s);
+        require(who != address(0), "bad signature");
+        return signer[who];
+    }
+}
+""")
+    assert !has_rule(good, "ecrecover-zero-address")
+}

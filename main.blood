@@ -412,7 +412,7 @@ pub fn detector_list() -> str {
     s
 }
 
-const DETECTORS: [str; 50] = [
+const DETECTORS: [str; 56] = [
     "reentrancy-eth              High           state written after a value-sending external call",
     "reentrancy-no-eth           Medium         state written after an external call",
     "reentrancy-benign           Low            state written after a call, read only here",
@@ -460,6 +460,12 @@ const DETECTORS: [str; 50] = [
     "dead-code                   Informational  internal function nothing calls",
     "unindexed-event-address     Informational  event address parameter is not indexed",
     "balance-reliance            Medium         an ether balance is copied into storage",
+    "unchecked-oracle-staleness  High           oracle answer used without a freshness check",
+    "spot-price-oracle           High           price read from a spot pool reserve or slot0",
+    "missing-slippage-guard      High           swap with no minimum output or a fake deadline",
+    "fee-on-transfer-accounting  High           credits the requested amount, not the received",
+    "ecrecover-zero-address      High           ecrecover result used without a zero check",
+    "unsafe-downcast             Medium         narrowing cast of an unbounded value",
     "unused-event                Informational  event declared but never emitted",
     "unused-modifier             Informational  modifier declared but never applied",
     "block-count-duration        Informational  a duration counted in blocks, not seconds",

@@ -34,7 +34,7 @@ test "every advertised detector exists in the rule set" {
     assert listed.contains("reentrancy-eth")
     assert listed.contains("weak-prng")
     assert listed.contains("naming-convention")
-    assert DETECTORS.len() == 50
+    assert DETECTORS.len() == 56
 }
 
 test "detect, fuzz and prove run end to end over one source" {

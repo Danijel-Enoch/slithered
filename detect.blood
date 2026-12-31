@@ -463,6 +463,11 @@ priv fn func(
     check_msg_value(f, fl, ctx, mut out)
     check_array_length(c, fl, ctx, mut out)
     check_balance_reliance(u, c, f, fl, ctx, mut out)
+    check_oracle_use(u, c, f, fl, env, ctx, mut out)
+    check_swap_guards(u, f, fl, env, ctx, mut out)
+    check_downcast(u, c, f, fl, env, ctx, mut out)
+    check_transfer_accounting(u, c, f, fl, ctx, mut out)
+    check_ecrecover(u, f, fl, ctx, mut out)
     check_block_duration(u, c, f, fl, ctx, mut out)
     check_storage_pointer(u, f, ctx, mut out)
     check_encode_packed(u, c, f, fl, ctx, mut out)
@@ -1025,6 +1030,275 @@ priv fn check_balance_reliance(
         emit(mut out, ctx, "balance-reliance", "An ether balance is copied into storage",
             .Medium, .Medium, write.line,
             "`${write.target}` records `${write.value}`, which anyone can inflate with `selfdestruct` and which goes stale as soon as the balance moves.")
+        return
+    }
+}
+
+/// Chainlink's `latestRoundData` returns five values; using only the answer means a feed that
+/// stopped updating still reads as live. Repeatedly the root cause of oracle losses.
+priv fn check_oracle_use(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if call.name == "latestRoundData" {
+            let reads_freshness = slithered.flow.Flow.reads_name(fl, "updatedAt")
+                || slithered.flow.Flow.reads_name(fl, "answeredInRound")
+                || mentions_in_checks(u, fl, "updatedAt")
+                || mentions_in_checks(u, fl, "answeredInRound")
+            if !reads_freshness {
+                emit(mut out, ctx, "unchecked-oracle-staleness", "Oracle answer used without a freshness check",
+                    .High, .Medium, call.line,
+                    "`${f.name}` takes the answer from `latestRoundData()` without reading `updatedAt` or `answeredInRound`, so a feed that stopped updating still reads as live.")
+            }
+        }
+        if call.name == "latestAnswer" {
+            emit(mut out, ctx, "unchecked-oracle-staleness", "Deprecated oracle call with no freshness data",
+                .High, .High, call.line,
+                "`latestAnswer()` carries no timestamp at all, so staleness cannot be checked; use `latestRoundData()`.")
+        }
+        // A spot reserve ratio is a price anyone with capital can move for one block.
+        if call.name == "getReserves" || call.name == "slot0" {
+            emit(mut out, ctx, "spot-price-oracle", "Price read from a spot pool",
+                .High, .Medium, call.line,
+                "`${call.name}()` reports the pool's state right now, so a flash loan can set it for the length of one transaction; read a time-weighted or off-chain price instead.")
+        }
+    }
+}
+
+priv fn mentions_in_checks(u: slithered.ast.Unit, fl: slithered.flow.Flow, name: str) -> bool {
+    for i in 0..fl.checks.len() {
+        if mentions_name(slithered.ast.Unit.text_of(u, fl.checks[i]), name) { return true }
+    }
+    false
+}
+
+const SWAP_NAMES: [str; 6] = [
+    "swapExactTokensForTokens", "swapExactETHForTokens", "swapExactTokensForETH",
+    "exactInputSingle", "exactInput", "swap",
+]
+
+/// A swap with no minimum output is a standing invitation to a sandwich.
+priv fn check_swap_guards(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        let named = false
+        for i in 0..SWAP_NAMES.len() {
+            let w: str = SWAP_NAMES[i]
+            if call.name == w { named = true }
+        }
+        if !named || call.args.len() < 2 { continue }
+        for a in 0..call.args.len() {
+            let text = slithered.ast.Unit.text_of(u, call.args[a])
+            if text == "0" {
+                emit(mut out, ctx, "missing-slippage-guard", "Swap with no minimum output",
+                    .High, .Medium, call.line,
+                    "`${call.name}` is called with a literal `0` where a minimum output belongs, so any sandwich is profitable and none of the loss is visible on chain.")
+                return
+            }
+            if text == "block.timestamp" || text == "now" {
+                emit(mut out, ctx, "missing-slippage-guard", "Swap deadline is the current block",
+                    .Medium, .Medium, call.line,
+                    "A `block.timestamp` deadline is satisfied whenever the transaction is mined, so it is not a deadline; pass one the caller chose.")
+                return
+            }
+        }
+    }
+}
+
+const NARROWING: [str; 8] = ["uint8", "uint16", "uint32", "uint64", "uint96", "uint128", "int64", "int128"]
+
+/// Solidity does not check a narrowing cast, so a value over the new width wraps silently.
+priv fn check_downcast(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    let said = false
+    for i in 0..fl.expr_ids.len() {
+        if said { break }
+        let id = fl.expr_ids[i]
+        if u.exprs[id] is .Call { callee, args, .. } {
+            if args.len() != 1 { continue }
+            let name = slithered.ast.Unit.callee_name(u, callee)
+            let dest = type_bits(name)
+            if dest == 0 || dest >= 256 { continue }
+            // Narrowing is pervasive and usually correct by construction: a timestamp into a
+            // `uint48`, a checkpoint value into a `uint208`. Only one shape is checkable
+            // without type inference -- a caller's argument narrowed on its way into storage.
+            let bits = slithered.taint.Env.taint(env, u, args[0])
+            if !slithered.taint.has(bits, slithered.taint.PARAM) { continue }
+            if slithered.taint.has(bits, slithered.taint.BLOCK) { continue }
+            if !wider_than(u, c, fl, args[0], dest, 0) { continue }
+            let whole = slithered.ast.Unit.text_of(u, id)
+            if !narrowed_into_state(c, fl, whole) { continue }
+            let inner = slithered.ast.Unit.text_of(u, args[0])
+            if bounded_before(u, fl, inner) { continue }
+            said = true
+            emit(mut out, ctx, "unsafe-downcast", "Narrowing cast of an unbounded value",
+                .Medium, .Medium, fl.expr_lines[i],
+                "`${slithered.ast.Unit.text_of(u, id)}` keeps only the low $dest bits; nothing bounds `$inner` first, so a larger value wraps instead of reverting.")
+        }
+    }
+}
+
+/// True when the narrowed value is written to a state variable.
+priv fn narrowed_into_state(
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    cast_text: str,
+) -> bool {
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !is_state(c, write.name) { continue }
+        if write.value.contains(cast_text) { return true }
+    }
+    false
+}
+
+/// The width a Solidity type name describes, or 0 when it is not an integer-shaped type.
+priv fn type_bits(ty: str) -> u64 {
+    let head = word_head(ty)
+    if head == "uint" || head == "int" { return 256 }
+    let widths: [str; 2] = ["uint", "int"]
+    for i in 0..widths.len() {
+        let w: str = widths[i]
+        if head.starts_with(w) && head.len() > w.len() {
+            return std.num.parse_u64(head[w.len()..]) ?? 0
+        }
+    }
+    if head == "bytes" { return 0 }
+    if head.starts_with("bytes") && head.len() > 5 {
+        let n = std.num.parse_u64(head[5..]) ?? 0
+        return n * 8
+    }
+    0
+}
+
+/// The first word of a type, dropping any data location.
+priv fn word_head(ty: str) -> str {
+    let space = ty.find(" ") ?? ty.len()
+    ty[0..space].clone()
+}
+
+/// True when the expression is known to hold more bits than `dest`.
+priv fn wider_than(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    id: u64,
+    dest: u64,
+    depth: u64,
+) -> bool {
+    if depth > 8 { return false }
+    match u.exprs[id] {
+        .Name { name } => {
+            let declared = slithered.flow.Flow.type_of(fl, name)
+            let ty = if declared != "" { declared } else { state_type(c, name) }
+            if ty == "" { return false }
+            type_bits(ty) > dest
+        },
+        .Member { base, field } => {
+            // `msg.value`, `block.timestamp` and friends are full-width words.
+            let base_text = slithered.ast.Unit.text_of(u, base)
+            if base_text == "msg" || base_text == "block" { return 256 > dest }
+            if field == "balance" { return 256 > dest }
+            if field == "length" { return false }
+            false
+        },
+        .Index { base, key } => wider_than(u, c, fl, base, dest, depth + 1),
+        .Binary { op, lhs, rhs } => {
+            wider_than(u, c, fl, lhs, dest, depth + 1)
+                || wider_than(u, c, fl, rhs, dest, depth + 1)
+        },
+        .Call { callee, args, .. } => {
+            let inner = type_bits(slithered.ast.Unit.callee_name(u, callee))
+            if inner > 0 { return inner > dest }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// True when some require in the function compares the value against a bound.
+priv fn bounded_before(u: slithered.ast.Unit, fl: slithered.flow.Flow, text: str) -> bool {
+    for i in 0..fl.checks.len() {
+        let check = slithered.ast.Unit.text_of(u, fl.checks[i])
+        if !mentions_name(check, text) { continue }
+        if check.contains("<") || check.contains(">") { return true }
+    }
+    false
+}
+
+/// A token that takes a fee on transfer delivers less than the requested amount, so crediting
+/// the requested amount mints value out of nothing.
+priv fn check_transfer_accounting(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if call.name != "transferFrom" || call.args.len() < 3 { continue }
+        let amount = slithered.ast.Unit.text_of(u, call.args[2])
+        if amount == "" { continue }
+        // Measuring the balance before and after is the fix; look for any balance read.
+        let measures = slithered.flow.Flow.calls_name(fl, "balanceOf")
+        if measures { continue }
+        let credits = false
+        for w in 0..fl.writes.len() {
+            let write = fl.writes[w]
+            if !is_state(c, write.name) { continue }
+            if mentions_name(write.value, amount) { credits = true }
+        }
+        if !credits { continue }
+        emit(mut out, ctx, "fee-on-transfer-accounting", "Credited amount is requested, not received",
+            .High, .Low, call.line,
+            "`${f.name}` credits `$amount` after pulling tokens, but a fee-on-transfer or rebasing token delivers less; measure the balance before and after and credit the difference.")
+        return
+    }
+}
+
+/// `ecrecover` returns the zero address for a malformed signature, which equals an
+/// uninitialized stored signer.
+priv fn check_ecrecover(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for k in 0..fl.calls.len() {
+        if fl.calls[k].name != "ecrecover" { continue }
+        let guarded_zero = false
+        for i in 0..fl.expr_ids.len() {
+            let text = slithered.ast.Unit.text_of(u, fl.expr_ids[i])
+            if text.contains("address(0)") || text.contains("!= 0") { guarded_zero = true }
+        }
+        if guarded_zero { continue }
+        emit(mut out, ctx, "ecrecover-zero-address", "ecrecover result used without a zero check",
+            .High, .Medium, fl.calls[k].line,
+            "`ecrecover` returns `address(0)` for a malformed signature; without a check that equals any signer slot that was never set.")
         return
     }
 }

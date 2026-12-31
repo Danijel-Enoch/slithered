@@ -68,20 +68,37 @@ contract C {
     let u = pair.0
     let c = slithered.ast.Unit.flattened(u, u.contracts[0])
     let flows = storage_flows(u, c)
+    let checked: u64 = 0
     for i in 0..c.funcs.len() {
         let f = c.funcs[i]
         let e = Env.of(u, c, f, [], flows)
         let bits = taint_of_last(u, e, f.name)
-        match f.name {
-            "s" => assert has(bits, SENDER) && !has(bits, PARAM),
-            "o" => assert has(bits, ORIGIN),
-            "t" => assert has(bits, BLOCK),
+        checked += match f.name {
+            "s" => {
+                assert has(bits, SENDER) && !has(bits, PARAM)
+                1
+            },
+            "o" => {
+                assert has(bits, ORIGIN)
+                1
+            },
+            "t" => {
+                assert has(bits, BLOCK)
+                1
+            },
             // `block.chainid` is fixed per chain, so it is configuration, not entropy.
-            "cid" => assert !has(bits, BLOCK),
-            "bal" => assert has(bits, BALANCE),
-            _ => (),
+            "cid" => {
+                assert !has(bits, BLOCK)
+                1
+            },
+            "bal" => {
+                assert has(bits, BALANCE)
+                1
+            },
+            _ => 0,
         }
     }
+    assert checked == 5
 }
 
 test "storage carries what another function wrote into it" {
