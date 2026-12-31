@@ -31,6 +31,8 @@ FP_CORPUS=audited ./bench/run_all.sh not-so-smart-contracts
 | echidna | 2.4.0 |
 | halmos | 0.3.3 |
 | solc | 0.8.20 and 0.4.25 (via `solc-select`) |
+| heimdall | 0.9.2 (prebuilt `heimdall-macos-arm64` from release 0.9.3) |
+| vyper | 0.4.3 (for reading the corpus; slithered does not invoke it) |
 | blood | 0.0.28 |
 | slithered | this tree |
 
@@ -44,7 +46,9 @@ Corpora:
 | `bench/corpus` | 10 contracts, Solidity 0.8, written for this comparison | one clean instance of each vulnerability class |
 | [`crytic/not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts) | 25 files, Solidity 0.4 | written by Slither's own authors, so it cannot be tuned in slithered's favour |
 | eight audited codebases — OpenZeppelin, Aave v3, Solady, Seaport, Uniswap v3-core and v4-core, Morpho Blue, Solmate | 744 files | audited production code: a false-positive test, not a bug-finding one |
-| `bench/mutations` | 11 patterns, 56 files | one bug per pattern in four positions, plus a known-safe twin |
+| `bench/mutations` | 11 patterns, 67 files | one bug per pattern in four positions **and once in Vyper**, plus a known-safe twin |
+| [`pcaversaccio/snekmate`](https://github.com/pcaversaccio/snekmate) | 25 Vyper modules | audited production Vyper: the Vyper front end's false-positive test |
+| `bench/bytecode` | 1 contract, source + runtime bytecode | does a finding survive the trip through decompilation |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
 
@@ -57,6 +61,10 @@ equivalent position and see whether it is still found, at the same severity.
 
 Each pattern directory in `bench/mutations/` holds a canonical form, three relocations, and a
 known-safe twin that must stay silent, so recall cannot be bought with noise.
+
+The critique's sharpest point was that syntactic patterns do not port to another language, so
+every pattern now also carries `r4_vyper.vy` — **the same bug written in Vyper**. It is scored as
+just another relocation, which makes the language a position like any other.
 
 | | recall | robustness | safe twins |
 |---|---|---|---|
@@ -514,14 +522,124 @@ Each fix is pinned by a regression test naming the issue.
 
 ### Issues that do not apply
 
-Anything about solc remappings, Foundry/Hardhat project layout, Vyper, Z3 invocation, Haskell
-worker scheduling, GPU backends, or EVM opcode semantics slithered does not execute (`MSIZE`,
-`RETURNDATACOPY`, `SELFDESTRUCT`, `CLZ`). slithered reads source and has no bytecode layer, so
-these have no counterpart in it.
+Anything about solc remappings, Foundry/Hardhat project layout, Z3 invocation, Haskell worker
+scheduling, GPU backends, or EVM opcode semantics slithered does not execute (`MSIZE`,
+`RETURNDATACOPY`, `SELFDESTRUCT`, `CLZ`). slithered has no EVM, so these have no counterpart.
+
+Slither's Vyper issues are a different case: Slither's Vyper support was removed, and slithered's
+is a first-class front end measured in §7 below.
 
 ---
 
-## 7. Limits of this comparison
+## 7. Vyper and bytecode front ends
+
+Slither removed Vyper support, so there is no head-to-head here. The question these two steps
+answer is narrower and more useful: **do the detectors depend on Solidity syntax?**
+
+### Vyper — snekmate, 25 audited modules
+
+`python3 bench/compare_vyper.py <snekmate>/src/snekmate`
+
+```
+25 .vy modules under .../snekmate/src/snekmate (mocks excluded)
+slithered:  25 parsed   202 findings   0.01s
+
+impact  check                   file                                        line  element
+------------------------------------------------------------------------------------------------
+High    arbitrary-send-eth      governance/timelock_controller.vy            879  _execute
+Medium  locked-ether            tokens/erc721.vy                             414  erc721
+
+2 High/Medium, at or under the ceiling of 3
+```
+
+All 25 modules parse (the 25 excluded files are `mocks/`, test scaffolding; the 13 `.vyi` files
+are interface stubs with no bodies). Both serious findings were read against source in
+`bench/VERDICTS.md`: `locked-ether` on `erc721` is a true positive — `safeTransferFrom` is
+`@external @payable` and the module never sends ether out — and the `arbitrary-send-eth` is the
+one documented module-import limitation.
+
+Getting from the first run to this one took five fixes, and only one of them was Vyper-specific
+in the interesting sense:
+
+| what was wrong | finding class it produced |
+|---|---|
+| `elif` recursed into the statement parser, which matched only `if`, desyncing every enclosing block | 2 × `uninitialized-state` on function parameters |
+| Vyper 0.4 `error Name:` has an indented field block, read as top-level state | 6 × `uninitialized-state` |
+| `@deploy @payable def __init__()` is the idiom for dropping the msg.value check from creation code, not a way to receive ether | 17 × `locked-ether` |
+| `raw_call` reverts on failure unless `revert_on_failure=False` | 3 × `unchecked-lowlevel` |
+| an internal param that every call site fills with `msg.sender` is not caller-chosen | `arbitrary-send-erc20` |
+
+The last one was **not a Vyper bug**. The identical false positive existed on the Solidity side —
+it reproduces in twelve lines of Solidity — and the fix (`params_always_sender` in `detect.blood`)
+removed it from both. Running the Vyper corpus found a Solidity engine gap, which is the argument
+for a second front end in one sentence.
+
+### The same bug in two languages
+
+Every mutation pattern now carries a Vyper twin, scored as a fourth relocation:
+
+```
+pattern                       canon        reloc  recall  robust   safe
+--------------------------------------------------------------------------
+arbitrary-send-erc20           High         ....    1.00    1.00     ok
+arbitrary-send-eth             High         ....    1.00    1.00     ok
+controlled-delegatecall        High         ....    1.00    1.00     ok
+msg-value-loop                 High         ....    1.00    1.00     ok
+reentrancy-eth                 High         ....    1.00    1.00     ok
+suicidal                       High         ....    1.00    1.00     ok
+tx-origin                      Medi         ....    1.00    1.00     ok
+unchecked-lowlevel             Medi         ....    1.00    1.00     ok
+unchecked-transfer             High         ....    1.00    1.00     ok
+unprotected-critical-write     High         ....    1.00    1.00     ok
+weak-prng                      High        .....    1.00    1.00     ok
+--------------------------------------------------------------------------
+TOTAL                                               1.00    1.00
+```
+
+Every detector fires on the Vyper form at the **same severity** as on the Solidity original. No
+detector was changed to make this happen — the front end normalises Vyper's builtins into the
+call shapes the rules already read (`send(to, amt)` into a member `send`, `raw_call(..., value=x)`
+into a value-bearing `call`, `is_delegate_call=True` into `delegatecall`), so the rules never
+learn which language they are looking at.
+
+### Bytecode — does a finding survive decompilation?
+
+`python3 bench/compare_bytecode.py`
+
+```
+contract           source  bytecode  recovered  lost
+------------------------------------------------------
+Vault.sol               2         3          2     0
+    only from bytecode: unchecked-lowlevel on withdraw
+
+every High/Medium source finding was recovered from runtime bytecode alone
+```
+
+`bench/bytecode/Vault.bin` is the optimised runtime bytecode of `bench/bytecode/Vault.sol`.
+slithered recognises it as bytecode, runs heimdall over it, and reads the result:
+
+```
+High (High confidence): State written after an external call
+  DecompiledContract.withdraw at .../decompiled.sol:35  [reentrancy-eth]
+High (High confidence): Critical state variable written without access control
+  DecompiledContract.setOwner at .../decompiled.sol:59  [unprotected-critical-write]
+```
+
+Both High findings come back with the **same rule and the same function name** — heimdall recovers
+selectors, so `withdraw` and `setOwner` survive as names, not as `func_0x2e1a7d4d`. The extra
+`unchecked-lowlevel` is decompilation noise: heimdall renders `require(ok)` as a `ret0.length`
+check that slithered does not recognise as consuming the call result. The harness treats extra
+bytecode findings as noise and only fails on **lost** ones.
+
+One real adjustment was needed. heimdall renders a plain `CALL` as
+`(bool success, bytes memory ret0) = address(x).transfer(amt)` — destructuring a tuple out of
+something that is spelled `transfer`. Read naively that looked gas-capped, and reentrancy dropped
+to Informational. A `transfer`/`send` whose result is tuple-destructured is a raw `CALL`, so
+`Call.gas_capped` now checks `!returns_tuple`.
+
+---
+
+## 8. Limits of this comparison
 
 State these alongside the numbers:
 
@@ -546,6 +664,13 @@ State these alongside the numbers:
   snapshot-versus-current-balance shape; it cannot tell whether a protocol's economics actually
   break. Several carry Low confidence by default for that reason. Economic and logic bugs remain
   out of reach, and pairing with invariant tests and manual review is still necessary.
+- **Vyper module imports are not followed.** A guard whose revert happens in an imported module
+  is invisible, which costs one false positive on snekmate. Expressions live in per-file arenas,
+  so following imports means remapping every expression id into the host unit.
+- **The bytecode front end is only as good as heimdall.** slithered does not read EVM — it reads
+  heimdall's Solidity. Anything the decompiler loses (precise types, internal function
+  boundaries, the difference between a checked and an unchecked call) is lost to slithered too,
+  and the single-contract fixture is a smoke test, not coverage.
 - **`detect --verify` can only lower confidence.** A search that cannot reach a line is weaker
   evidence than a detector that found one, so triage never removes a finding or changes a
   severity. It also only reaches a verdict when its queue empties inside the budget; on a

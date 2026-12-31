@@ -35,6 +35,22 @@ fi
 
 echo
 echo "=============================================================="
+echo " 2c. Vyper front end — snekmate"
+echo "=============================================================="
+if [ -n "${VYPER_CORPUS:-}" ]; then
+  python3 bench/compare_vyper.py "$VYPER_CORPUS"
+else
+  echo "set VYPER_CORPUS=<a tree of .vy files> to run this step"
+fi
+
+echo
+echo "=============================================================="
+echo " 2d. bytecode front end — does a finding survive decompilation?"
+echo "=============================================================="
+python3 bench/compare_bytecode.py
+
+echo
+echo "=============================================================="
 echo " 3. fuzz vs echidna"
 echo "=============================================================="
 solc-select use 0.8.20 >/dev/null 2>&1 || true

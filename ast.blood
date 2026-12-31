@@ -124,8 +124,17 @@ pub struct Contract {
     pub line: u64
 }
 
+/// Which front end produced a unit. Version-dependent rules mean different things in each:
+/// Solidity gained checked arithmetic in 0.8, whereas Vyper has always had it.
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Solidity
+    Vyper
+}
+
 /// One parsed source file, holding the node arenas its contracts point into.
 pub struct Unit {
+    pub language: Language
     pub path: str
     pub pragma: str
     pub pragma_line: u64
@@ -175,6 +184,16 @@ pub fn Unit.callee_name(u: Unit, id: u64) -> str {
         .Name { name } => name.clone(),
         .Member { base, field } => field.clone(),
         .Call { callee, .. } => Unit.callee_name(u, callee),
+        _ => "",
+    }
+}
+
+/// The callee name of a node held in a bare arena, for a front end that is still building
+/// one and has no `Unit` yet.
+pub fn Unit.callee_name_in(exprs: Vec<Expr>, id: u64) -> str {
+    match exprs[id] {
+        .Name { name } => name.clone(),
+        .Member { base, field } => field.clone(),
         _ => "",
     }
 }
@@ -376,6 +395,15 @@ priv fn copy_members(
         events.push(c.events[i].clone())
         event_params.push(if i < c.event_params.len() { c.event_params[i].clone() } else { "" })
     }
+}
+
+/// Copies a list of functions, for a front end assembling contracts of its own.
+pub fn clone_funcs(fs: Vec<Func>) -> Vec<Func> {
+    let out: Vec<Func> = []
+    for i in 0..fs.len() {
+        out.push(clone_func(fs[i]))
+    }
+    out
 }
 
 pub fn clone_func(f: Func) -> Func {

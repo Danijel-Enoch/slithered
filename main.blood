@@ -11,7 +11,7 @@ usage:
   slithered prove <path...> [options]          symbolic checking, like halmos
   slithered all <path...> [options]            all three
 
-A path is a .sol file, a directory searched for .sol files, a file holding EVM
+A path is a .sol or .vy file, a directory searched for both, a file holding EVM
 bytecode as hex, or a deployed contract address. Bytecode and addresses are
 decompiled with heimdall first; the findings then carry a note saying so.
   slithered detectors                          list every detector
@@ -238,7 +238,7 @@ pub fn main() -> u8
         },
     }
     if cfg.files.len() == 0 {
-        std.sys.Stdio.eprintln("slithered: give at least one .sol file or directory")
+        std.sys.Stdio.eprintln("slithered: give at least one .sol or .vy file, or a directory")
         return 2
     }
     let sources: Vec<str> = []
@@ -264,7 +264,7 @@ pub fn main() -> u8
             },
         }
         // A file of hex is bytecode, whatever it is called.
-        if !given.ends_with(".sol") && !(kind.kind is .Dir) {
+        if !given.ends_with(".sol") && !given.ends_with(".vy") && !(kind.kind is .Dir) {
             let head = std.sys.Fs.read_text(given) ?? ""
             if slithered.bytecode.looks_like_bytecode(head) {
                 let got = recover(cfg, given, mut decompiled)
@@ -286,7 +286,7 @@ pub fn main() -> u8
         sources.push(given.clone())
     }
     if sources.len() == 0 && !unreadable {
-        std.sys.Stdio.eprintln("slithered: no .sol files found")
+        std.sys.Stdio.eprintln("slithered: no .sol or .vy files found")
         return 2
     }
     let worst: u64 = 0
@@ -305,7 +305,11 @@ pub fn main() -> u8
                 continue
             },
         }
-        let u = slithered.parse.file(path, src)
+        let u = if path.ends_with(".vy") || path.ends_with(".vyi") {
+            slithered.vyper.file(path, src)
+        } else {
+            slithered.parse.file(path, src)
+        }
         let code = handle(cfg, u, mut totals)?
         if code > worst { worst = code }
     }
@@ -510,7 +514,7 @@ priv fn gather(
             gather(path, root, mut out, cfg, depth + 1)?
             continue
         }
-        if name.ends_with(".sol") { out.push(path) }
+        if name.ends_with(".sol") || name.ends_with(".vy") { out.push(path) }
     }
 }
 

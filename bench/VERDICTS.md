@@ -74,3 +74,23 @@ so none can quietly come back.
 
 Mutation robustness stayed at 1.00 throughout, and no detector class slither reports went
 missing, so none of the precision was bought by weakening detection.
+
+## Vyper — snekmate
+
+`python3 bench/compare_vyper.py <snekmate>/src/snekmate` parses all 25 modules (mocks excluded)
+in 0.01s and reports 202 findings, of which 2 are High/Medium. Both were read against source.
+
+| finding | verdict |
+|---|---|
+| `locked-ether` on `erc721` (`tokens/erc721.vy:414`) | **True positive.** `safeTransferFrom` is `@external @payable` and nothing in the module ever sends ether out — no `send`, no `raw_call`, no `self.balance` read. Ether sent with a transfer is stuck. This is the same finding Slither reports on Solidity ERC-721s that mark transfers payable. |
+| `arbitrary-send-eth` on `timelock_controller._execute` (`governance/timelock_controller.vy:879`) | **False positive, known limitation.** The caller `execute` is gated by `self._only_role_or_open_role(EXECUTOR_ROLE)`, whose body reverts via `access_control._check_role(role, msg.sender)` — a call into **another module**. slithered analyses one Vyper file at a time, so the guard is invisible. See *Vyper module imports* in `PLAN.md`. |
+
+### Vyper findings that were dismissed, and what was fixed
+
+| finding | why it was wrong |
+|---|---|
+| 6 × `uninitialized-state` on `timelock_controller` `delay`/`min_delay`/`targets`/`payloads`/`amounts`/`target` | Vyper 0.4 `error Name:` declarations have an indented **field block**, which the parser read as top-level state. `error` is now skipped like `struct` and `flag`. |
+| 2 × `uninitialized-state` on `base64` `base64_url`/`data_length` | `elif` recursed into the statement parser, which only matched `if` — so `elif` fell through to an expression statement and **desynced the whole block structure**, leaving function parameters to be read as state. |
+| 17 × `locked-ether` on importable modules | `@deploy @payable def __init__()` is the Vyper idiom for **dropping the msg.value check from creation code**; a payable constructor is not a way to receive ether afterwards, and there is no fallback. `locked-ether` now ignores constructors, and counts only externally reachable payable functions — an `@internal @payable` helper is not an entry point. |
+| 3 × `unchecked-lowlevel` on `batch_distributor` and `create3` | `raw_call` **reverts on failure by default**. Its result is only unchecked when `revert_on_failure=False` is passed. |
+| `arbitrary-send-erc20` on `erc4626._deposit` | `_deposit` is internal and **every call site passes `msg.sender`** for `sender`, so the address is not caller-chosen. The same false positive existed on the Solidity side and was fixed there too (`params_always_sender`). |

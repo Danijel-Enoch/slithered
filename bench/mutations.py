@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Mutation-robustness harness.
 
-For each pattern directory: one `canonical.sol`, one or more `rN_*.sol` relocations that are
-semantically the same bug, and a `safe.sol` twin that must stay silent.
+For each pattern directory: one `canonical.sol`, one or more `rN_*.sol`/`rN_*.vy` relocations
+that are semantically the same bug, and a `safe.sol` twin that must stay silent. A `.vy`
+relocation moves the bug to another language, not just another place in the file.
 
   recall      = caught / (canonical + relocations)
   robustness  = caught in every position / caught in canonical   (0 if canonical itself missed)
@@ -49,7 +50,9 @@ for d in patterns:
     spec = json.load(open(os.path.join(d, "expect.json")))
     rule, want_sev = spec["rule"], spec.get("severity")
     canon = hit(os.path.join(d, "canonical.sol"), rule)
-    relocs = sorted(glob.glob(os.path.join(d, "r*_*.sol")))
+    # A `.vy` relocation is the same bug in Vyper: it tests that the rule reads semantics and
+    # not Solidity syntax, which is where pattern-matching analysers fall down.
+    relocs = sorted(glob.glob(os.path.join(d, "r*_*.sol")) + glob.glob(os.path.join(d, "r*_*.vy")))
     reloc_hits = [hit(p, rule) for p in relocs]
 
     caught = (1 if canon else 0) + sum(1 for h in reloc_hits if h)

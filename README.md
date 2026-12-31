@@ -1,16 +1,38 @@
 # slithered
 
 A smart-contract audit tool in [Blood](https://github.com/anomalyco/blood). One binary, three analyses
-over Solidity source:
+over **Solidity, Vyper and deployed bytecode**:
 
 | Command | Does what | Comparable to |
 |---|---|---|
-| `slithered detect` | 28 static detectors, severity-ranked | Slither |
+| `slithered detect` | 67 static detectors, severity-ranked | Slither |
 | `slithered fuzz` | property fuzzing with call sequences and shrinking | Echidna |
 | `slithered prove` | bounded symbolic checking with counterexamples | Halmos |
 
 All three run on one parser and one interpreter, so a rule, a fuzz run and a proof all see the same
 program.
+
+### Three front ends, one set of rules
+
+| Input | How it is read |
+|---|---|
+| `.sol` | parsed directly |
+| `.vy`, `.vyi` | parsed directly — the indentation is turned into blocks and Vyper's builtins into the call shapes the rules read, so no detector is Vyper-specific |
+| `0x…` runtime bytecode, a `.bin` file, or a deployed address | decompiled with [heimdall](https://github.com/Jon-Becker/heimdall-rs), then parsed as Solidity |
+
+The rules do not know which front end they are looking at. `bench/mutations.py` proves it: every
+one of the 11 bug patterns is also written in Vyper, and every detector fires on the Vyper twin at
+the same severity as the Solidity original. `bench/compare_bytecode.py` proves the other half —
+both High findings on the fixture contract are recovered from its runtime bytecode alone.
+
+```sh
+./slithered detect contracts/            # a tree of .sol and .vy
+./slithered detect Vault.bin             # runtime bytecode
+./slithered detect 0xA0b8…eB48 --rpc-url $RPC   # a deployed contract
+```
+
+Bytecode input needs `heimdall` on PATH (`--keep-decompiled <dir>` to keep what it produced).
+Findings from bytecode carry a note saying the source was decompiled.
 
 ## Build
 
@@ -196,15 +218,17 @@ because the comparison forced a coverage-guided corpus and bisection shrinking i
 | `lex.blood` | Solidity tokenizer |
 | `ast.blood` | node types; expressions and statements live in per-file arenas |
 | `parse.blood` | contracts, state, functions, modifiers, statements, full expression precedence |
+| `vyper.blood` | Vyper front end: indentation to blocks, decorators to visibility and mutability, builtins to the call shapes the rules read |
+| `bytecode.blood` | recognises bytecode and addresses, shells out to heimdall, hands back Solidity |
 | `flow.blood` | per-function facts: calls, writes, reads, loops, guards, in walk order |
-| `detect.blood` | the 28 rules |
+| `detect.blood` | the 67 rules |
 | `interp.blood` | 256-bit interpreter: storage, balances, modifiers, 0.8 overflow panics, rollback |
 | `fuzz.blood` | sequence generation, property checking, shrinking |
 | `prove.blood` | path exploration, branch flipping, counterexample models |
 | `report.blood` | console and JSON output |
 | `main.blood` | CLI |
 
-`detect` is purely syntactic, so it works on any file that parses. `fuzz` and `prove` execute the
+`detect` needs only a parse, so it works on any file any front end can read. `fuzz` and `prove` execute the
 contract, so they need the subset below.
 
 ## What it does not do
@@ -219,7 +243,13 @@ Worth knowing before you trust a green result:
   control flow, arithmetic and low-level calls run. Structs, enums, dynamic arrays, `assembly`,
   `try`/`catch` and `using … for` are parsed and skipped — a skipped statement is reported as "not
   modelled" rather than silently treated as a no-op.
-- **No EVM.** There is no bytecode, no gas and no second contract. An external call moves ether and
+- **No Vyper module imports.** Vyper 0.4's `from .. import access_control` is recorded but not
+  followed, so a guard whose revert happens in another module is invisible. On snekmate this
+  costs exactly one false positive, recorded in `bench/VERDICTS.md`. Following imports means
+  merging two expression arenas, which is the next real piece of work on the Vyper side.
+- **No EVM.** There is no bytecode interpreter, no gas and no second contract. Bytecode input is
+  decompiled to Solidity and then read as source — what heimdall could not recover, slithered
+  cannot see. An external call moves ether and
   returns success without running any callee code, so *reentrancy is found by `detect`, not by
   `fuzz`*.
 - **`int256` is modelled as unsigned.** Signed comparisons and signed overflow are wrong.

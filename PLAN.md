@@ -90,11 +90,33 @@ suppress a true finding.
 
 ### Explicitly not doing
 
-- **Vyper / language-agnostic IR.** A second front end for a tool this size is not worth it.
+- ~~**Vyper / language-agnostic IR.** A second front end for a tool this size is not worth it.~~
+  **Reversed and done.** `vyper.blood` reads `.vy`/`.vyi` by turning indentation into blocks and
+  Vyper's builtins into the call shapes the existing rules already read, so no detector is
+  language-specific. Measured by a Vyper twin of all 11 mutation patterns: every detector fires
+  at the same severity as on the Solidity original.
+- ~~**No bytecode layer.**~~ **Reversed and done.** `bytecode.blood` recognises runtime bytecode,
+  a `.bin` file or a deployed address and shells out to heimdall, then parses the result as
+  Solidity. `bench/compare_bytecode.py` gates on every High/Medium source finding being
+  recovered from bytecode alone.
 - **A real SMT backend.** `BENCHMARKS.md` already says halmos wins here and why; competing is
   not the goal.
 - **Full cross-file import resolution.** Large, and the single-file limitation is documented
   and understood.
+
+### Vyper module imports — the one known gap
+
+Vyper 0.4 modules (`from ..auth import access_control`, `uses: access_control`) are recorded but
+not followed. A guard whose revert happens inside the imported module is therefore invisible:
+on snekmate, `timelock_controller._execute` is reported as `arbitrary-send-eth` even though its
+caller is gated, because the gate ends in `access_control._check_role(role, msg.sender)` in
+another file.
+
+Following imports is not a parser change — expressions and statements live in **per-file arenas**,
+so merging a module means remapping every expression id in its bodies into the host unit. That is
+the next real piece of work on the Vyper side, and it is why the gap is documented rather than
+patched with a name-matching heuristic for `_check_role`-shaped calls, which is exactly the
+pattern-matching fragility this plan set out to remove.
 
 ---
 

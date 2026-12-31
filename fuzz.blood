@@ -295,6 +295,8 @@ priv fn fresh(
 
 /// Solidity below 0.8 wraps instead of reverting.
 pub fn pre_0_8(u: slithered.ast.Unit) -> bool {
+    // Vyper reverts on overflow at every version.
+    if u.language is .Vyper { return false }
     let at = u.pragma.find("0.") ?? return false
     let rest: view str = u.pragma[at + 2..]
     let end = rest.find(".") ?? rest.len()

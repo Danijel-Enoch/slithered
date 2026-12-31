@@ -1,0 +1,224 @@
+namespace slithered.vyper
+
+priv fn shape(src: str) -> str {
+    let toks = lex(src)
+    let s = ""
+    for i in 0..toks.len() {
+        if toks[i].kind is .Eof { break }
+        if i > 0 { s.push(" ") }
+        s.push(toks[i].text)
+    }
+    s
+}
+
+test "indentation becomes braces and line ends become semicolons" {
+    let got = shape("""
+@external
+def f():
+    a: uint256 = 1
+    b: uint256 = 2
+""")
+    assert got == "@ external ; def f ( ) : { a : uint256 = 1 ; b : uint256 = 2 }"
+}
+
+test "nesting closes every level it opened" {
+    let got = shape("""
+def f():
+    if x:
+        y = 1
+    z = 2
+""")
+    assert got == "def f ( ) : { if x : { y = 1 } z = 2 }"
+}
+
+test "a newline inside brackets is just whitespace" {
+    let got = shape("""
+def f(
+    a: uint256,
+    b: uint256,
+):
+    pass
+""")
+    assert got == "def f ( a : uint256 , b : uint256 , ) : { pass }"
+}
+
+test "comments and blank lines carry no structure" {
+    let got = shape("""
+# a note
+def f():
+    # another
+
+    x = 1
+""")
+    assert got == "def f ( ) : { x = 1 }"
+}
+
+test "word operators are rewritten to symbols" {
+    assert shape("x = a and b or not c") == "x = a && b || ! c"
+    assert shape("x = True") == "x = true"
+    assert shape("x = False") == "x = false"
+}
+
+test "strings, docstrings and byte literals stay whole" {
+    assert shape("x = \"hi there\"") == "x = \"hi there\""
+    assert shape("x = b\"\"") == "x = b\"\""
+    let doc = shape("""
+def f():
+    \"\"\"
+    a docstring with def and : inside
+    \"\"\"
+    x = 1
+""")
+    assert doc.contains("docstring with def")
+    assert doc.ends_with("x = 1 }")
+}
+
+test "a dedent to column zero closes everything" {
+    let got = shape("""
+def f():
+    if a:
+        if b:
+            x = 1
+y: uint256
+""")
+    assert got == "def f ( ) : { if a : { if b : { x = 1 } } } y : uint256"
+}
+
+priv const VAULT: str = """
+# pragma version ^0.4.0
+
+interface IERC20:
+    def transfer(to: address, amount: uint256) -> bool: nonpayable
+
+event Withdrawn:
+    who: indexed(address)
+    amount: uint256
+
+owner: public(address)
+balances: public(HashMap[address, uint256])
+total: uint256
+token: public(IERC20)
+
+@deploy
+def __init__():
+    self.owner = msg.sender
+
+@external
+@payable
+def deposit():
+    self.balances[msg.sender] += msg.value
+    self.total += msg.value
+
+@external
+def withdraw(amount: uint256):
+    assert self.balances[msg.sender] >= amount, "balance"
+    raw_call(msg.sender, b"", value=amount)
+    self.balances[msg.sender] -= amount
+    log Withdrawn(msg.sender, amount)
+
+@external
+def set_owner(new_owner: address):
+    self.owner = new_owner
+
+@external
+@view
+def balance_of(who: address) -> uint256:
+    return self.balances[who]
+"""
+
+test "a vyper module becomes one contract named after the file" {
+    let u = file("contracts/Vault.vy", VAULT)
+    assert u.contracts.len() == 2
+    assert u.contracts[0].name == "Vault"
+    assert u.contracts[1].name == "IERC20"
+    assert u.contracts[1].kind == "interface"
+    assert u.pragma.contains("0.4.0")
+}
+
+test "state declarations carry visibility and a normalised type" {
+    let c = file("Vault.vy", VAULT).contracts[0]
+    assert c.state.len() == 4
+    assert c.state[0].name == "owner"
+    assert c.state[0].vis is .Public
+    assert c.state[0].ty == "address"
+    assert c.state[1].name == "balances"
+    // `HashMap[address, uint256]` must read as a mapping for the container rules.
+    assert c.state[1].ty == "mapping(address=>uint256)"
+    assert c.state[2].name == "total"
+    assert c.state[2].vis is .Internal
+}
+
+test "decorators become visibility, mutability and the constructor flag" {
+    let c = file("Vault.vy", VAULT).contracts[0]
+    assert c.funcs.len() == 5
+    assert c.funcs[0].is_constructor
+    assert c.funcs[1].name == "deposit"
+    assert c.funcs[1].vis is .External
+    assert c.funcs[1].mutability is .Payable
+    assert c.funcs[2].name == "withdraw"
+    assert c.funcs[2].params.len() == 1
+    assert c.funcs[2].params[0].name == "amount"
+    assert c.funcs[2].params[0].ty == "uint256"
+    assert c.funcs[4].mutability is .View
+    assert c.funcs[4].returns.len() == 1
+    assert c.funcs[4].returns[0].ty == "uint256"
+}
+
+test "self is collapsed so state reads as a plain name" {
+    let u = file("Vault.vy", VAULT)
+    let fl = slithered.flow.Flow.of(u, u.contracts[0].funcs[2])
+    // `self.balances[msg.sender] -= amount` is a write to `balances`.
+    let wrote = false
+    for i in 0..fl.writes.len() {
+        if fl.writes[i].name == "balances" { wrote = true }
+    }
+    assert wrote
+}
+
+test "raw_call becomes a value-sending low-level call" {
+    let u = file("Vault.vy", VAULT)
+    let fl = slithered.flow.Flow.of(u, u.contracts[0].funcs[2])
+    let found = false
+    for i in 0..fl.calls.len() {
+        let call = fl.calls[i]
+        if call.name == "call" {
+            found = true
+            assert call.base == "msg.sender"
+            assert call.with_value
+            assert slithered.flow.Call.sends_value(call)
+            assert !slithered.flow.Call.gas_capped(call)
+        }
+    }
+    assert found
+}
+
+test "assert becomes require and log becomes emit" {
+    let u = file("Vault.vy", VAULT)
+    let f = u.contracts[0].funcs[2]
+    let fl = slithered.flow.Flow.of(u, f)
+    // Two: the `assert`, and the implicit revert-on-failure of `raw_call`.
+    assert fl.checks.len() == 2
+    let saw_balance = false
+    for i in 0..fl.checks.len() {
+        if slithered.ast.Unit.text_of(u, fl.checks[i]) == "balances[msg.sender] >= amount" {
+            saw_balance = true
+        }
+    }
+    assert saw_balance
+    assert fl.emits == 1
+    assert fl.emit_names[0] == "Withdrawn"
+}
+
+test "send becomes a gas-capped member transfer" {
+    let u = file("P.vy", """
+@external
+def pay(to: address, amount: uint256):
+    send(to, amount)
+""")
+    let fl = slithered.flow.Flow.of(u, u.contracts[0].funcs[0])
+    assert fl.calls.len() == 1
+    assert fl.calls[0].name == "send"
+    assert fl.calls[0].base == "to"
+    assert slithered.flow.Call.sends_value(fl.calls[0])
+    assert slithered.flow.Call.gas_capped(fl.calls[0])
+}

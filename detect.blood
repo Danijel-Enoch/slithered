@@ -121,16 +121,18 @@ pub fn sort_findings(mut out: Vec<Finding>) {
 
 priv fn check_pragma(u: slithered.ast.Unit, mut out: Vec<Finding>) {
     let ctx = Ctx { contract: "", element: "pragma" }
+    let language = if u.language is .Vyper { "vyper" } else { "solidity" }
     if u.pragma == "" {
-        emit(mut out, ctx, "solc-version", "No solidity pragma", .Informational, .High, 1,
-            "The file declares no `pragma solidity`, so the compiler version is unpinned.")
+        emit(mut out, ctx, "solc-version", "No compiler version pragma", .Informational, .High, 1,
+            "The file pins no $language version, so it compiles with whatever is installed.")
         return
     }
     if u.pragma.contains("^") || u.pragma.contains(">") {
         emit(mut out, ctx, "solc-version", "Floating pragma", .Informational, .High, u.pragma_line,
             "`${u.pragma}` lets the file compile with versions it was never tested against; pin an exact version.")
     }
-    if pre_0_8(u.pragma) && has_implementation(u) {
+    // Vyper has always checked arithmetic, so its version numbers say nothing about overflow.
+    if u.language is .Solidity && pre_0_8(u.pragma) && has_implementation(u) {
         emit(mut out, ctx, "unchecked-arithmetic", "Compiler older than 0.8 has no overflow checks",
             .Low, .High, u.pragma_line,
             "`${u.pragma}` selects a compiler whose arithmetic wraps silently; use 0.8.x or SafeMath.")
@@ -261,7 +263,8 @@ priv fn contract(
     for i in 0..own.funcs.len() {
         if i >= flows.len() { break }
         let env = slithered.taint.Env.of(u, c, c.funcs[i], unprotected, storage_flows, returns)
-        func(u, c, c.funcs[i], flows[i], env, summaries, reachable, protected, mut out)
+        let from_sender = params_always_sender(u, c, flows, c.funcs[i], i)
+        func(u, c, c.funcs[i], flows[i], env, summaries, reachable, protected, from_sender, mut out)
     }
     check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)
     check_shadowed_state(u, own, mut out)
@@ -531,7 +534,10 @@ priv fn check_locked_ether(
     let payable = false
     let line: u64 = c.line
     for i in 0..c.funcs.len() {
-        if c.funcs[i].mutability is .Payable {
+        // A payable constructor only takes ether at deployment: Vyper spells `@deploy @payable`
+        // purely to drop the msg.value check from creation code, and there is no fallback.
+        let vis_in = c.funcs[i].vis is .Public || c.funcs[i].vis is .External
+        if c.funcs[i].mutability is .Payable && !c.funcs[i].is_constructor && vis_in {
             payable = true
             line = c.funcs[i].line
         }
@@ -588,6 +594,7 @@ priv fn func(
     summaries: Vec<slithered.summary.Summary>,
     reachable: Vec<str>,
     protected: Vec<str>,
+    from_sender: Vec<str>,
     mut out: Vec<Finding>,
 ) {
     if !f.has_body { return }
@@ -600,7 +607,7 @@ priv fn func(
     let exposed = (is_exposed(f) || seen_name(reachable, f.name)) && !f.is_modifier
 
     if !locked { check_reentrancy(u, c, f, fl, summaries, ctx, mut out) }
-    check_calls(u, c, f, fl, env, summaries, ctx, guarded, exposed, mut out)
+    check_calls(u, c, f, fl, env, summaries, ctx, guarded, exposed, from_sender, mut out)
     check_ignored_results(u, fl, ctx, mut out)
     check_origin(fl, ctx, f, mut out)
     check_loops(u, c, f, fl, summaries, ctx, mut out)
@@ -835,6 +842,46 @@ priv fn reentrancy_locked(
     false
 }
 
+/// Parameters of an internal function that every in-contract call site fills with `msg.sender`.
+/// Such a parameter is not caller-chosen however much it looks like a plain argument, so a rule
+/// that turns on "the caller picked this address" must not fire on it.
+priv fn params_always_sender(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    f: slithered.ast.Func,
+    self_at: u64,
+) -> Vec<str> {
+    let fixed: Vec<str> = []
+    // An entry point can be called directly, so what its siblings pass proves nothing.
+    if is_exposed(f) || f.is_modifier || f.params.len() == 0 { return fixed }
+    let callers: u64 = 0
+    let sender: Vec<bool> = []
+    for pi in 0..f.params.len() { sender.push(true) }
+    for j in 0..c.funcs.len() {
+        if j == self_at || j >= flows.len() { continue }
+        let fl = flows[j]
+        for k in 0..fl.calls.len() {
+            let call = fl.calls[k]
+            if call.name != f.name { continue }
+            callers += 1
+            for pi in 0..f.params.len() {
+                if pi >= call.args.len() {
+                    sender[pi] = false
+                    continue()
+                }
+                let text = slithered.ast.Unit.text_of(u, call.args[pi])
+                if text != "msg.sender" { sender[pi] = false }
+            }
+        }
+    }
+    if callers == 0 { return fixed }
+    for pi in 0..f.params.len() {
+        if sender[pi] && f.params[pi].name != "" { fixed.push(f.params[pi].name.clone()) }
+    }
+    fixed
+}
+
 /// True when at least one sibling calls `name` and every one of them is already protected.
 priv fn every_caller_protected(
     c: slithered.ast.Contract,
@@ -956,6 +1003,7 @@ priv fn check_calls(
     ctx: Ctx,
     guarded: bool,
     exposed: bool,
+    from_sender: Vec<str>,
     mut out: Vec<Finding>,
 ) {
     let said_destroy: Vec<str> = []
@@ -997,6 +1045,7 @@ priv fn check_calls(
             let from_bits = slithered.taint.Env.taint(env, u, call.args[0])
             if slithered.taint.has(from_bits, slithered.taint.CALLER_CHOSEN)
                 && !slithered.taint.has(from_bits, slithered.taint.SENDER)
+                && !seen_name(from_sender, from)
                 && !checks_a_signature(fl) {
                 emit(mut out, ctx, "arbitrary-send-erc20", "Token is pulled from a caller-chosen address",
                     .High, .Medium, call.line,
