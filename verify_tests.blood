@@ -1,0 +1,90 @@
+namespace slithered.verify
+
+priv fn confidence_for(src: str, rule: str, element: str) -> slithered.detect.Confidence {
+    let u = slithered.parse.file("t.sol", src)
+    let found = triage(u, slithered.detect.unit(u), slithered.prove.Options.standard())
+    for i in 0..found.len() {
+        if found[i].rule == rule && found[i].element == element { return found[i].confidence }
+    }
+    .High
+}
+
+test "a finding behind contradictory requires loses confidence" {
+    let src = """
+pragma solidity 0.8.20;
+contract C {
+    uint256 public fee;
+    function setFee(uint256 f) external {
+        require(f > 100, "min");
+        require(f < 50, "max");
+        fee = f;
+    }
+}
+"""
+    assert confidence_for(src, "unprotected-critical-write", "setFee") is .Low
+}
+
+test "a reachable finding keeps its confidence" {
+    let src = """
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    function setOwner(address n) external { owner = n; }
+}
+"""
+    assert confidence_for(src, "unprotected-critical-write", "setOwner") is .Medium
+}
+
+test "triage never drops a finding" {
+    let u = slithered.parse.file("t.sol", """
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    uint256 public fee;
+    function setOwner(address n) external { owner = n; }
+    function setFee(uint256 f) external {
+        require(f > 100, "min");
+        require(f < 50, "max");
+        fee = f;
+    }
+    function kill() external { selfdestruct(payable(msg.sender)); }
+}
+""")
+    let before = slithered.detect.unit(u)
+    let after = triage(u, before, slithered.prove.Options.standard())
+    // Re-rating is not filtering: the same findings come back, some with less confidence.
+    assert after.len() == before.len()
+    for i in 0..before.len() {
+        let want = before[i]
+        let found = false
+        for k in 0..after.len() {
+            let got = after[k]
+            if got.rule == want.rule && got.element == want.element && got.line == want.line {
+                found = true
+                // Severity is never touched, only confidence.
+                assert got.severity == want.severity
+            }
+        }
+        assert found
+    }
+}
+
+test "the reached-line set covers a straight-line body" {
+    let u = slithered.parse.file("t.sol", """
+pragma solidity 0.8.20;
+contract C {
+    uint256 public a;
+    uint256 public b;
+    function run() external {
+        a = 1;
+        b = 2;
+    }
+}
+""")
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let reach = of_function(u, c, c.funcs[0], slithered.prove.Options.standard())
+    assert reach.decided
+    // `a = 1` and `b = 2` are lines 6 and 7 of the block string.
+    assert reach.lines.contains(6)
+    assert reach.lines.contains(7)
+}

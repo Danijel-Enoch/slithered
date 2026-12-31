@@ -1,0 +1,170 @@
+namespace slithered.verify
+
+/// Lines the symbolic explorer managed to reach in one function, and whether the search was
+/// complete enough for "not reached" to mean anything.
+pub struct Reach {
+    pub lines: Set<u64>
+    pub decided: bool
+}
+
+/// Explores a function the way `prove` does and records which source lines any path touched.
+/// This is the path-sensitive half the Slither authors proposed building on SlithIR: slithered
+/// already has the executor, so a detector finding can be asked whether its line runs at all.
+pub fn of_function(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    opts: slithered.prove.Options,
+) -> Reach {
+    let seen: Set<u64> = []
+    let out = Reach { lines: seen, decided: false }
+    if !f.has_body || f.is_modifier { return out }
+    // Seed every probe up front, so "the queue emptied" is a real statement about the search
+    // rather than an artefact of probes trickling in until the step budget ran out.
+    let queue: Vec<Vec<uint.U256>> = [zeros(f.params.len())]
+    let rng = std.rand.seeded(opts.seed)
+    let pool = slithered.prove.literal_pool(u, f)
+    let probes = std.num.min(opts.probes, 64)
+    for i in 0..probes {
+        queue.push(random_like(mut rng, f, pool))
+    }
+    let tried: Set<str> = []
+    let runs: u64 = 0
+    loop (steps: u64 = 0) {
+        if steps >= opts.max_paths * 8 { break }
+        if queue.len() == 0 {
+            // Nothing left to try and the budget held: the search saw what it could.
+            out.decided = runs > 0
+            break
+        }
+        let inputs = queue.pop() ?? []
+        let key = key_of(inputs)
+        if tried.contains(key) { continue(steps + 1) }
+        tried.insert(key)
+        let m = slithered.interp.Machine.new(!slithered.fuzz.pre_0_8(u))
+        m.max_steps = opts.max_steps
+        slithered.interp.Machine.set_balance(
+            mut m, opts.sender, uint.U256.from_u64(1_000_000_000_000_000_000),
+        )
+        let _ = slithered.interp.deploy(mut m, u, c, opts.sender)
+        let _ = slithered.interp.invoke(
+            mut m, u, c, f, inputs, opts.sender, uint.U256.ZERO, true,
+        )
+        runs += 1
+        let touched = m.covered.items_view()
+        for i in 0..touched.len() {
+            out.lines.insert(slithered.ast.Unit.stmt_line(u, touched[i]))
+        }
+        for bi in 0..m.branches.len() {
+            let candidates = slithered.prove.flips(m, bi, inputs)
+            for k in 0..candidates.len() {
+                if queue.len() < 2048 { queue.push(candidates[k].clone()) }
+            }
+        }
+        continue(steps + 1)
+    }
+    out
+}
+
+priv fn zeros(n: u64) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    for i in 0..n {
+        out.push(uint.U256.ZERO)
+    }
+    out
+}
+
+priv fn random_like(
+    mut rng: std.rand.Rng,
+    f: slithered.ast.Func,
+    pool: Vec<uint.U256>,
+) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    for i in 0..f.params.len() {
+        if pool.len() > 0 && std.rand.Rng.below(mut rng, 100) < 70 {
+            out.push(pool[std.rand.Rng.below(mut rng, pool.len())])
+            continue
+        }
+        out.push(uint.U256.from_u64(std.rand.Rng.next(mut rng)))
+    }
+    out
+}
+
+priv fn key_of(inputs: Vec<uint.U256>) -> str {
+    let s = ""
+    for i in 0..inputs.len() {
+        s.push("${inputs[i]}")
+        s.push(",")
+    }
+    s
+}
+
+/// Re-rates findings by whether the symbolic search could reach the line they sit on.
+/// Only ever lowers confidence: a search that cannot reach a line is weaker evidence than a
+/// detector that found one, so it must not be able to hide a true finding.
+pub fn triage(
+    u: slithered.ast.Unit,
+    findings: Vec<slithered.detect.Finding>,
+    opts: slithered.prove.Options,
+) -> Vec<slithered.detect.Finding> {
+    let out: Vec<slithered.detect.Finding> = []
+    for ci in 0..u.contracts.len() {
+        let c = slithered.ast.Unit.flattened(u, u.contracts[ci])
+        for fi in 0..c.funcs.len() {
+            let f = c.funcs[fi]
+            if !wanted(findings, u.contracts[ci].name, f.name) { continue }
+            let reach = of_function(u, c, f, opts)
+            if !reach.decided { continue }
+            for i in 0..findings.len() {
+                let found = findings[i]
+                if found.contract != u.contracts[ci].name || found.element != f.name { continue }
+                if found.line == 0 { continue }
+                if reach.lines.contains(found.line) { continue }
+                out.push(slithered.detect.Finding {
+                    rule: found.rule.clone(),
+                    title: found.title.clone(),
+                    severity: found.severity,
+                    confidence: .Low,
+                    contract: found.contract.clone(),
+                    element: found.element.clone(),
+                    line: found.line,
+                    detail: "${found.detail} (no input the symbolic search tried reaches this line, so it may be unreachable)",
+                })
+            }
+        }
+    }
+    // Everything the triage did not rewrite passes through unchanged.
+    for i in 0..findings.len() {
+        let found = findings[i]
+        if rewritten(out, found) { continue }
+        out.push(found.clone())
+    }
+    slithered.detect.sort_findings(mut out)
+    out
+}
+
+priv fn wanted(
+    findings: Vec<slithered.detect.Finding>,
+    contract: str,
+    element: str,
+) -> bool {
+    for i in 0..findings.len() {
+        let found = findings[i]
+        if found.contract == contract && found.element == element && found.line > 0 { return true }
+    }
+    false
+}
+
+priv fn rewritten(
+    out: Vec<slithered.detect.Finding>,
+    found: slithered.detect.Finding,
+) -> bool {
+    for i in 0..out.len() {
+        let had = out[i]
+        if had.rule == found.rule && had.element == found.element && had.line == found.line
+            && had.contract == found.contract {
+            return true
+        }
+    }
+    false
+}

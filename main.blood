@@ -23,6 +23,9 @@ shared options:
                          (default: node_modules, lib/forge-std, /test/, /mocks/)
 
 detect options:
+  --verify               re-run each finding's function through the symbolic
+                         executor and lower the confidence of findings on lines
+                         no explored path reaches
   --min <severity>       lowest severity to report: informational, optimization,
                          low, medium, high (default informational)
   --exclude <a,b,c>      detector names to skip
@@ -59,6 +62,7 @@ priv struct Config {
     priv max_paths: u64
     priv probes: u64
     priv quiet: bool
+    priv verify: bool
     priv exclude_paths: Vec<str>
     priv error: str
 }
@@ -80,6 +84,7 @@ priv fn Config.empty() -> Config {
         max_paths: 256,
         probes: 512,
         quiet: false,
+        verify: false,
         exclude_paths: ["node_modules", "lib/forge-std", "/test/", "/mocks/"],
         error: "",
     }
@@ -100,6 +105,10 @@ priv fn parse_args(args: Vec<str>) -> Config {
             "--json" => continue(i + 1),
             "--quiet" => {
                 cfg.quiet = true
+                continue(i + 1)
+            },
+            "--verify" => {
+                cfg.verify = true
                 continue(i + 1)
             },
             "--no-shrink" => {
@@ -268,7 +277,14 @@ priv fn run_detect(
     cfg: Config,
     u: slithered.ast.Unit,
 ) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let all = slithered.detect.unit(u)
+    let raw = slithered.detect.unit(u)
+    let all = if cfg.verify {
+        let opts = slithered.prove.Options.standard()
+        opts.seed = cfg.seed
+        slithered.verify.triage(u, raw, opts)
+    } else {
+        raw
+    }
     let kept: Vec<slithered.detect.Finding> = []
     let failing = false
     for i in 0..all.len() {
@@ -412,7 +428,7 @@ pub fn detector_list() -> str {
     s
 }
 
-const DETECTORS: [str; 64] = [
+const DETECTORS: [str; 67] = [
     "reentrancy-eth              High           state written after a value-sending external call",
     "reentrancy-no-eth           Medium         state written after an external call",
     "read-only-reentrancy        High           a view function can be read mid-update",
@@ -447,6 +463,9 @@ const DETECTORS: [str; 64] = [
     "shadowing-local             Low            local variable shadows state",
     "events-access               Low            privileged change emits no event",
     "unchecked-arithmetic        Low            compiler older than 0.8 wraps silently",
+    "two-step-ownership          Low            ownership changes in one step",
+    "transfer-gas-stipend        Low            value sent with a fixed 2300 gas stipend",
+    "unbounded-array-growth      Medium         anyone can grow an array that is iterated",
     "costly-loop                 Informational  storage written inside a loop",
     "boolean-equal               Informational  boolean compared to a literal",
     "low-level-calls             Informational  raw call, delegatecall or staticcall",

@@ -763,3 +763,72 @@ contract Gov {
 """)
     assert !has_rule(good, "flashloan-governance")
 }
+
+// --- Group D ---
+
+test "a one-step ownership handover is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    constructor() { owner = msg.sender; }
+    function transferOwnership(address n) external {
+        require(msg.sender == owner, "auth");
+        owner = n;
+    }
+}
+""")
+    assert has_rule(bad, "two-step-ownership")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    address public pendingOwner;
+    constructor() { owner = msg.sender; }
+    function transferOwnership(address n) external {
+        require(msg.sender == owner, "auth");
+        pendingOwner = n;
+    }
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner, "auth");
+        owner = pendingOwner;
+    }
+}
+""")
+    assert !has_rule(good, "two-step-ownership")
+}
+
+test "an array anyone can grow and something iterates is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address[] public holders;
+    mapping(address => uint256) public bal;
+    function join() external { holders.push(msg.sender); }
+    function payAll() external {
+        for (uint256 i = 0; i < holders.length; i++) { bal[holders[i]] += 1; }
+    }
+}
+""")
+    assert has_rule(bad, "unbounded-array-growth")
+    // Nothing iterates it, so length is not a liability.
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address[] public holders;
+    function join() external { holders.push(msg.sender); }
+    function at(uint256 i) external view returns (address) { return holders[i]; }
+}
+""")
+    assert !has_rule(good, "unbounded-array-growth")
+}
+
+test "a fixed gas stipend is reported" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    function pay(address payable to) external { to.transfer(1 ether); }
+}
+""")
+    assert has_rule(names, "transfer-gas-stipend")
+}

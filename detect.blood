@@ -110,7 +110,7 @@ pub fn unit(u: slithered.ast.Unit) -> Vec<Finding> {
     out
 }
 
-priv fn sort_findings(mut out: Vec<Finding>) {
+pub fn sort_findings(mut out: Vec<Finding>) {
     out.sort_by { a, b =>
         let by_sev = b.severity.cmp(a.severity)
         if by_sev is .Equal { a.line.cmp(b.line) } else { by_sev }
@@ -521,6 +521,9 @@ priv fn func(
     check_signer_loop(u, f, fl, ctx, mut out)
     check_message_replay(u, c, f, fl, ctx, exposed, mut out)
     check_snapshot_voting(u, c, f, fl, ctx, mut out)
+    check_ownership_handover(u, c, f, fl, ctx, guarded, exposed, mut out)
+    check_unbounded_growth(u, c, f, fl, env, ctx, exposed, mut out)
+    check_gas_stipend(u, f, fl, ctx, mut out)
     check_block_duration(u, c, f, fl, ctx, mut out)
     check_storage_pointer(u, f, ctx, mut out)
     check_encode_packed(u, c, f, fl, ctx, mut out)
@@ -1058,6 +1061,100 @@ priv fn check_dead_code(
                 .Informational, .Medium, f.line,
                 "`${own.name}.${f.name}` is shadowed by `$shadow.${f.name}`, so deployments of `$shadow` never run this body.")
         }
+    }
+}
+
+/// A one-step ownership transfer sends control to whatever address was typed, with no way back
+/// if it was wrong.
+priv fn check_ownership_handover(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    guarded: bool,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed || !guarded || f.is_constructor { return }
+    let lower = std.text.ascii_lower_str(f.name)
+    if !lower.contains("transferownership") && !lower.contains("setowner")
+        && !lower.contains("changeowner") { return }
+    // A two-step handover stores a pending owner for the new owner to accept.
+    for i in 0..c.state.len() {
+        let name = std.text.ascii_lower_str(c.state[i].name)
+        if name.contains("pending") || name.contains("nominated") || name.contains("proposed") {
+            return
+        }
+    }
+    for w in 0..fl.writes.len() {
+        if !is_state(c, fl.writes[w].name) { continue }
+        if !is_privileged_name(fl.writes[w].name) { continue }
+        emit(mut out, ctx, "two-step-ownership", "Ownership changes in one step",
+            .Low, .High, fl.writes[w].line,
+            "`${f.name}` hands control straight to the address it was given; a mistyped address cannot be undone. Store it as pending and require the new owner to accept.")
+        return
+    }
+}
+
+/// An array anyone can grow becomes a loop nobody can afford to run.
+priv fn check_unbounded_growth(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
+    ctx: Ctx,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed { return }
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if call.name != "push" || call.base == "" { continue }
+        let root = call.base.clone()
+        if !is_state(c, root) { continue }
+        // Only a problem once something iterates it.
+        if !iterated_anywhere(u, c, root) { continue }
+        emit(mut out, ctx, "unbounded-array-growth", "Anyone can grow an array that is iterated",
+            .Medium, .Medium, call.line,
+            "`${f.name}` appends to `$root`, which another function loops over; once it is long enough that loop runs out of gas and whatever depends on it stops working.")
+        return
+    }
+}
+
+priv fn iterated_anywhere(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    name: str,
+) -> bool {
+    for i in 0..c.funcs.len() {
+        let fl = slithered.flow.Flow.of(u, c.funcs[i])
+        if fl.loop_lines.len() == 0 { continue }
+        for r in 0..fl.reads.len() {
+            let read: str = fl.reads[r]
+            if read == "${name}.length" { return true }
+        }
+    }
+    false
+}
+
+/// `transfer` and `send` forward 2300 gas, which stopped being enough for some receivers after
+/// the gas costs changed in EIP-1884.
+priv fn check_gas_stipend(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if !slithered.flow.Call.gas_capped(call) { continue }
+        emit(mut out, ctx, "transfer-gas-stipend", "Value sent with a fixed 2300 gas stipend",
+            .Low, .High, call.line,
+            "`${call.name}` forwards only 2300 gas, so a recipient whose `receive` does anything -- a multisig, a proxy, an account contract -- cannot be paid. Use `call` with the result checked, plus reentrancy protection.")
+        return
     }
 }
 

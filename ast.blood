@@ -141,6 +141,27 @@ pub fn Unit.stmt(u: Unit, id: u64) -> view Stmt from { u } { u.stmts[id] }
 /// Reads one expression out of a unit's arena.
 pub fn Unit.expr(u: Unit, id: u64) -> view Expr from { u } { u.exprs[id] }
 
+/// The source line a statement came from.
+pub fn Unit.stmt_line(u: Unit, id: u64) -> u64 {
+    match u.stmts[id] {
+        .VarDecl { ty, name, init, line } => line,
+        .Assign { target, op, value, line } => line,
+        .Eval { expr, line } => line,
+        .If { cond, then_body, else_body, line } => line,
+        .While { cond, body, line } => line,
+        .For { init, cond, step, body, line } => line,
+        .Block { body, line } => line,
+        .Unchecked { body, line } => line,
+        .Return { value, line } => line,
+        .Emit { name, line } => line,
+        .Revert { line } => line,
+        .Break { line } => line,
+        .Continue { line } => line,
+        .Placeholder { line } => line,
+        .Unsupported { text, line } => line,
+    }
+}
+
 /// The name a callee expression refers to, ignoring any receiver.
 pub fn Unit.callee_name(u: Unit, id: u64) -> str {
     match u.exprs[id] {

@@ -21,6 +21,11 @@ test "fuzz and prove options reach the config" {
     assert cfg.max_paths == 12
 }
 
+test "the verify flag reaches the config" {
+    assert parse_args(["detect", "a.sol", "--verify"]).verify
+    assert !parse_args(["detect", "a.sol"]).verify
+}
+
 test "bad usage is reported, not guessed at" {
     assert parse_args(["detect", "--nope"]).error == "unknown option `--nope`"
     assert parse_args(["detect", "--min"]).error == "--min needs a value"
@@ -34,7 +39,7 @@ test "every advertised detector exists in the rule set" {
     assert listed.contains("reentrancy-eth")
     assert listed.contains("weak-prng")
     assert listed.contains("naming-convention")
-    assert DETECTORS.len() == 64
+    assert DETECTORS.len() == 67
 }
 
 test "detect, fuzz and prove run end to end over one source" {
