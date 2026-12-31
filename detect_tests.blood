@@ -500,3 +500,103 @@ contract C {
 """)
     assert !has_rule(good, "ecrecover-zero-address")
 }
+
+// --- Group B: patterns that need to see across functions. ---
+
+test "a view read mid-update is reported (Curve/Sentiment 2023 shape)" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract Pool {
+    uint256 public totalSupply;
+    uint256 public reserve;
+    function withdraw(uint256 shares) external {
+        uint256 amount = (reserve * shares) / totalSupply;
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok);
+        totalSupply -= shares;
+        reserve -= amount;
+    }
+    function virtualPrice() external view returns (uint256) {
+        return (reserve * 1e18) / totalSupply;
+    }
+}
+""")
+    assert has_rule(bad, "read-only-reentrancy")
+    // Updating before the call, the fix, leaves nothing stale to read.
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract Pool {
+    uint256 public totalSupply;
+    uint256 public reserve;
+    function withdraw(uint256 shares) external {
+        uint256 amount = (reserve * shares) / totalSupply;
+        totalSupply -= shares;
+        reserve -= amount;
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok);
+    }
+    function virtualPrice() external view returns (uint256) {
+        return (reserve * 1e18) / totalSupply;
+    }
+}
+""")
+    assert !has_rule(good, "read-only-reentrancy")
+}
+
+test "a sibling that spends the slot updated late is reported" {
+    let names = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) public bal;
+    function claim() external {
+        uint256 amt = 1 ether;
+        (bool ok, ) = msg.sender.call{value: amt}("");
+        require(ok);
+        bal[msg.sender] = 0;
+    }
+    function spend(uint256 amt) external {
+        require(bal[msg.sender] >= amt, "balance");
+        bal[msg.sender] -= amt;
+    }
+}
+""")
+    assert has_rule(names, "reentrancy-cross-function")
+}
+
+test "an open initializer is reported (Parity/Wormhole shape)" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    uint256 public fee;
+    function initialize(address o, uint256 f) external {
+        owner = o;
+        fee = f;
+    }
+}
+""")
+    assert has_rule(bad, "unprotected-initializer")
+    // The OpenZeppelin modifier is the fix.
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    function initialize(address o) external initializer { owner = o; }
+}
+""")
+    assert !has_rule(good, "unprotected-initializer")
+    // So is a hand-rolled flag.
+    let also_good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    bool private initialized;
+    address public owner;
+    function initialize(address o) external {
+        require(!initialized, "already initialized");
+        initialized = true;
+        owner = o;
+    }
+}
+""")
+    assert !has_rule(also_good, "unprotected-initializer")
+}

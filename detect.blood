@@ -225,6 +225,8 @@ priv fn contract(
     }
     check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)
     check_shadowed_state(u, own, mut out)
+    check_read_only_reentrancy(u, c, own, flows, summaries, mut out)
+    check_cross_function_reentrancy(u, c, own, flows, summaries, mut out)
     check_dead_code(u, c, own, flows, mut out)
     check_unused_declarations(c, own, flows, mut out)
     check_locked_ether(u, c, own, flows, mut out)
@@ -504,6 +506,7 @@ priv fn func(
     check_downcast(u, c, f, fl, env, ctx, mut out)
     check_transfer_accounting(u, c, f, fl, ctx, mut out)
     check_ecrecover(u, f, fl, ctx, mut out)
+    check_initializer(u, c, f, fl, ctx, guarded, exposed, mut out)
     check_block_duration(u, c, f, fl, ctx, mut out)
     check_storage_pointer(u, f, ctx, mut out)
     check_encode_packed(u, c, f, fl, ctx, mut out)
@@ -1042,6 +1045,171 @@ priv fn check_dead_code(
                 "`${own.name}.${f.name}` is shadowed by `$shadow.${f.name}`, so deployments of `$shadow` never run this body.")
         }
     }
+}
+
+/// A `view` function that reads state a mutating path updates only after an external call
+/// returns a stale answer while that call is in flight. The Curve and Sentiment losses of 2023
+/// were read by exactly this shape.
+priv fn check_read_only_reentrancy(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    summaries: Vec<slithered.summary.Summary>,
+    mut out: Vec<Finding>,
+) {
+    // State left stale across an external call by some mutating function.
+    let stale: Vec<str> = []
+    for i in 0..c.funcs.len() {
+        if i >= flows.len() { break }
+        if c.funcs[i].mutability is .View | .Pure { continue }
+        let fl = flows[i]
+        for k in 0..fl.calls.len() {
+            let call = fl.calls[k]
+            let inner = slithered.summary.for_call(c, summaries, call)
+            let reaches = slithered.flow.Call.is_external(call)
+                || (inner is .Some(s) && s.external_call)
+            if !reaches { continue }
+            for w in 0..fl.writes.len() {
+                let write = fl.writes[w]
+                if write.order <= call.order { continue }
+                if !is_state(c, write.name) { continue }
+                if !seen_name(stale, write.name) { stale.push(write.name.clone()) }
+            }
+        }
+    }
+    if stale.len() == 0 { return }
+    for i in 0..own.funcs.len() {
+        if i >= flows.len() { break }
+        let f = own.funcs[i]
+        if !(f.mutability is .View | .Pure) { continue }
+        if !is_exposed(f) { continue }
+        if has_modifier_like(f, "nonreentrant") { continue }
+        for s in 0..stale.len() {
+            let name: str = stale[s]
+            if !slithered.flow.Flow.reads_name(flows[i], name) { continue }
+            // A getter that returns the slot is not the vulnerability: anyone reading it can
+            // see it is a raw balance. The damage is a view that computes a rate from it,
+            // because callers price off that without knowing it can be read mid-update.
+            if !computes_rate(u, flows[i], name) { continue }
+            let ctx = Ctx { contract: own.name.clone(), element: f.name.clone() }
+            emit(mut out, ctx, "read-only-reentrancy", "A view function can be read mid-update",
+                .High, .Medium, f.line,
+                "`${f.name}` reads `$name`, which another function updates only after it makes an external call. A contract re-entered during that call reads the stale value, and anything pricing off this view is wrong for the length of that call.")
+            return
+        }
+    }
+}
+
+/// True when the function divides or multiplies using the named slot, which is what makes it
+/// a price rather than a getter.
+priv fn computes_rate(
+    u: slithered.ast.Unit,
+    fl: slithered.flow.Flow,
+    name: str,
+) -> bool {
+    for i in 0..fl.expr_ids.len() {
+        if u.exprs[fl.expr_ids[i]] is .Binary { op, lhs, rhs } {
+            if !(op is .Div | .Mul) { continue }
+            let whole = slithered.ast.Unit.text_of(u, fl.expr_ids[i])
+            if mentions_name(whole, name) { return true }
+        }
+    }
+    false
+}
+
+/// Two functions sharing a slot, where one makes an external call before writing it: the
+/// callee re-enters through the other one.
+priv fn check_cross_function_reentrancy(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    summaries: Vec<slithered.summary.Summary>,
+    mut out: Vec<Finding>,
+) {
+    for i in 0..own.funcs.len() {
+        if i >= flows.len() { break }
+        let f = own.funcs[i]
+        if !is_exposed(f) || f.is_modifier { continue }
+        if has_modifier_like(f, "nonreentrant") { continue }
+        let fl = flows[i]
+        for k in 0..fl.calls.len() {
+            let call = fl.calls[k]
+            let inner = slithered.summary.for_call(c, summaries, call)
+            let reaches = slithered.flow.Call.is_external(call)
+                || (inner is .Some(s) && s.external_call)
+            if !reaches { continue }
+            for w in 0..fl.writes.len() {
+                let write = fl.writes[w]
+                if write.order <= call.order { continue }
+                if !is_state(c, write.name) { continue }
+                // The same function reading it first is plain reentrancy, already reported.
+                if slithered.flow.Flow.reads_before(fl, write.name, call.order) { continue }
+                let other = sibling_spending(c, own, flows, i, write.name)
+                if other == "" { continue }
+                let ctx = Ctx { contract: own.name.clone(), element: f.name.clone() }
+                emit(mut out, ctx, "reentrancy-cross-function", "Another function spends the slot this one updates late",
+                    .High, .Medium, write.line,
+                    "`${f.name}` writes `${write.name}` only after calling out, and `$other` decides from `${write.name}`; the callee can re-enter through `$other` while the old value still stands.")
+                return
+            }
+        }
+    }
+}
+
+/// Another exposed function that reads the slot before changing state.
+priv fn sibling_spending(
+    c: slithered.ast.Contract,
+    own: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    self_at: u64,
+    name: str,
+) -> str {
+    for j in 0..own.funcs.len() {
+        if j == self_at || j >= flows.len() { continue }
+        let g = own.funcs[j]
+        if !is_exposed(g) || g.is_modifier || g.is_constructor { continue }
+        if g.mutability is .View | .Pure { continue }
+        if !slithered.flow.Flow.reads_name(flows[j], name) { continue }
+        if !slithered.flow.Flow.writes_to(flows[j], name) { continue }
+        return g.name.clone()
+    }
+    ""
+}
+
+/// An initializer anyone can call takes the contract over; an implementation that leaves its
+/// own initializers open is the Parity and Wormhole shape.
+priv fn check_initializer(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    guarded: bool,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed || f.is_constructor { return }
+    let lower = std.text.ascii_lower_str(f.name)
+    if !lower.starts_with("initialize") && !lower.starts_with("init") { return }
+    if guarded || has_modifier_like(f, "initializer") || has_modifier_like(f, "reinitializer") {
+        return
+    }
+    // A hand-rolled `require(!initialized)` guard counts too.
+    for i in 0..fl.checks.len() {
+        let text = slithered.ast.Unit.text_of(u, fl.checks[i])
+        let lower_check = std.text.ascii_lower_str(text)
+        if lower_check.contains("initial") || lower_check.contains("version") { return }
+    }
+    let sets_state = false
+    for w in 0..fl.writes.len() {
+        if is_state(c, fl.writes[w].name) { sets_state = true }
+    }
+    if !sets_state { return }
+    emit(mut out, ctx, "unprotected-initializer", "Anyone can run the initializer",
+        .High, .Medium, f.line,
+        "`${f.name}` sets up the contract's state with nothing stopping a second call, so whoever calls it first -- or next -- owns the result.")
 }
 
 /// Events and modifiers that nothing uses, which still cost deployment gas
