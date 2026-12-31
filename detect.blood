@@ -185,11 +185,43 @@ priv fn contract(
             if is_state(c, name) && !seen_name(unprotected, name) { unprotected.push(name.clone()) }
         }
     }
+    // Functions an outside caller can reach without passing a guard, following internal
+    // calls: a helper called from an unguarded entry point is just as reachable.
+    let reachable: Vec<str> = []
+    for i in 0..c.funcs.len() {
+        if i >= flows.len() { break }
+        let f = c.funcs[i]
+        if !is_exposed(f) || f.is_constructor || f.is_modifier { continue }
+        if has_access_control(u, c, f, flows[i]) { continue }
+        if !seen_name(reachable, f.name) { reachable.push(f.name.clone()) }
+    }
+    loop (round: u64 = 0) {
+        if round >= 3 { break }
+        let grew = false
+        for i in 0..c.funcs.len() {
+            if i >= flows.len() { break }
+            if !seen_name(reachable, c.funcs[i].name) { continue }
+            for k in 0..flows[i].calls.len() {
+                let call = flows[i].calls[k]
+                if call.base != "" { continue }
+                let .Some(ci) = slithered.summary.index_of(c, call.name) else { continue }
+                if has_access_control(u, c, c.funcs[ci], flows[ci]) { continue }
+                if seen_name(reachable, call.name) { continue }
+                reachable.push(call.name.clone())
+                grew = true
+            }
+        }
+        if !grew { break }
+        continue(round + 1)
+    }
     let storage_flows = slithered.taint.storage_flows(u, c)
+    // What each function does including everything it calls, so a bug laundered into a helper
+    // is still the caller's bug.
+    let summaries = slithered.summary.of_contract(u, c, flows, storage_flows)
     for i in 0..own.funcs.len() {
         if i >= flows.len() { break }
         let env = slithered.taint.Env.of(u, c, c.funcs[i], unprotected, storage_flows)
-        func(u, c, c.funcs[i], flows[i], env, mut out)
+        func(u, c, c.funcs[i], flows[i], env, summaries, reachable, mut out)
     }
     check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)
     check_shadowed_state(u, own, mut out)
@@ -442,18 +474,22 @@ priv fn func(
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
     env: slithered.taint.Env,
+    summaries: Vec<slithered.summary.Summary>,
+    reachable: Vec<str>,
     mut out: Vec<Finding>,
 ) {
     if !f.has_body { return }
     let ctx = Ctx { contract: c.name.clone(), element: f.name.clone() }
+    let own_summary = slithered.summary.index_of(c, f.name)
     let guarded = has_access_control(u, c, f, fl)
-    let exposed = is_exposed(f) && !f.is_modifier
+        || (own_summary is .Some(si) && si < summaries.len() && summaries[si].sender_guard)
+    let exposed = (is_exposed(f) || seen_name(reachable, f.name)) && !f.is_modifier
 
-    check_reentrancy(u, c, f, fl, ctx, mut out)
-    check_calls(u, c, f, fl, env, ctx, guarded, exposed, mut out)
+    check_reentrancy(u, c, f, fl, summaries, ctx, mut out)
+    check_calls(u, c, f, fl, env, summaries, ctx, guarded, exposed, mut out)
     check_ignored_results(u, fl, ctx, mut out)
     check_origin(fl, ctx, f, mut out)
-    check_loops(u, c, fl, ctx, mut out)
+    check_loops(u, c, f, fl, summaries, ctx, mut out)
     check_zero_address(u, c, f, fl, ctx, mut out)
     check_shadowing(c, f, fl, ctx, mut out)
     check_expr_patterns(u, env, fl, ctx, mut out)
@@ -473,7 +509,7 @@ priv fn func(
     check_encode_packed(u, c, f, fl, ctx, mut out)
     check_modifier_shape(u, f, ctx, mut out)
     check_events_maths(c, f, fl, ctx, exposed, mut out)
-    check_access_gap(u, c, f, fl, ctx, guarded, exposed, mut out)
+    check_access_gap(u, c, f, fl, summaries, ctx, guarded, exposed, mut out)
     if exposed && !is_mixed_case(f.name) && !f.is_constructor && !is_harness_name(f.name) {
         emit(mut out, ctx, "naming-convention", "Function name is not mixedCase", .Informational, .High,
             f.line, "`${f.name}` should be named in mixedCase.")
@@ -487,6 +523,7 @@ priv fn check_reentrancy(
     c: slithered.ast.Contract,
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
+    summaries: Vec<slithered.summary.Summary>,
     ctx: Ctx,
     mut out: Vec<Finding>,
 ) {
@@ -494,11 +531,19 @@ priv fn check_reentrancy(
     let handled: Vec<str> = []
     for k in 0..fl.calls.len() {
         let call = fl.calls[k]
-        if !slithered.flow.Call.is_external(call) { continue }
-        let target = call_text(call)
+        // A helper that makes the call counts as making it here.
+        let inner = slithered.summary.for_call(c, summaries, call)
+        let through_helper = inner is .Some(s) && s.external_call
+        if !slithered.flow.Call.is_external(call) && !through_helper { continue }
+        let target = if through_helper { "${call.name}()" } else { call_text(call) }
         if seen_name(handled, target) { continue }
+        let sends = slithered.flow.Call.sends_value(call)
+            || (inner is .Some(s2) && s2.sends_value)
+        let capped = slithered.flow.Call.gas_capped(call)
+            || (inner is .Some(s3) && s3.gas_capped && !slithered.flow.Call.sends_value(call))
         let dangerous: Vec<str> = []
         let benign: Vec<str> = []
+        // Writes the function makes itself after the call...
         for w in 0..fl.writes.len() {
             let write = fl.writes[w]
             if write.order <= call.order { continue }
@@ -511,17 +556,31 @@ priv fn check_reentrancy(
                 if !seen_name(benign, write.name) { benign.push(write.name.clone()) }
             }
         }
+        // ...and writes made by a helper called after it.
+        for k2 in 0..fl.calls.len() {
+            if fl.calls[k2].order <= call.order { continue }
+            let later = slithered.summary.for_call(c, summaries, fl.calls[k2])
+            let .Some(s) = later else { continue }
+            for w in 0..s.writes.len() {
+                let name: str = s.writes[w]
+                if seen_name(dangerous, name) || seen_name(benign, name) { continue }
+                if slithered.flow.Flow.reads_before(fl, name, call.order) {
+                    dangerous.push(name.clone())
+                } else {
+                    benign.push(name.clone())
+                }
+            }
+        }
         let after_emit = emits_after(fl, call.order)
         if dangerous.len() == 0 && benign.len() == 0 && !after_emit { continue }
         handled.push(target.clone())
-        let capped = slithered.flow.Call.gas_capped(call)
         if dangerous.len() > 0 {
             let names = std.text.join(dangerous, ", ")
             if capped {
                 emit(mut out, ctx, "reentrancy-unlimited-gas", "State written after a gas-capped transfer",
                     .Informational, .Medium, call.line,
                     "`${f.name}` sends through `$target`, then writes `$names`. `${call.name}` forwards only 2300 gas, so re-entry is limited, but the ordering is still wrong.")
-            } else if slithered.flow.Call.sends_value(call) {
+            } else if sends {
                 emit(mut out, ctx, "reentrancy-eth", "State written after a value-sending external call",
                     .High, .Medium, call.line,
                     "`${f.name}` reads `$names`, calls `$target` with ether and all remaining gas, and only then writes `$names` back; the callee can re-enter and withdraw repeatedly.")
@@ -586,11 +645,13 @@ priv fn check_calls(
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
     env: slithered.taint.Env,
+    summaries: Vec<slithered.summary.Summary>,
     ctx: Ctx,
     guarded: bool,
     exposed: bool,
     mut out: Vec<Finding>,
 ) {
+    let said_destroy: Vec<str> = []
     for k in 0..fl.calls.len() {
         let call = fl.calls[k]
         let target = call_text(call)
@@ -633,11 +694,12 @@ priv fn check_calls(
                     "`$target` takes `$from` from the caller, so anyone who has approved this contract can be drained.")
             }
         }
-        if call.name == "selfdestruct" || call.name == "suicide" {
-            if exposed && !guarded {
-                emit(mut out, ctx, "suicidal", "Anyone can destroy the contract", .High, .High,
-                    call.line, "`${f.name}` is callable by anyone and reaches `${call.name}`.")
-            }
+        let destroys = call.name == "selfdestruct" || call.name == "suicide"
+            || (slithered.summary.for_call(c, summaries, call) is .Some(sd) && sd.destroys)
+        if destroys && exposed && !guarded && !seen_name(said_destroy, f.name) {
+            said_destroy.push(f.name.clone())
+            emit(mut out, ctx, "suicidal", "Anyone can destroy the contract", .High, .High,
+                call.line, "`${f.name}` is callable by anyone and reaches `selfdestruct`.")
         }
         if slithered.flow.Call.sends_value(call) && exposed && !guarded {
             let bits = receiver_taint(u, env, call.callee)
@@ -727,7 +789,9 @@ priv fn check_origin(
 priv fn check_loops(
     u: slithered.ast.Unit,
     c: slithered.ast.Contract,
+    f: slithered.ast.Func,
     fl: slithered.flow.Flow,
+    summaries: Vec<slithered.summary.Summary>,
     ctx: Ctx,
     mut out: Vec<Finding>,
 ) {
@@ -739,16 +803,30 @@ priv fn check_loops(
             break
         }
     }
+    let said_value = false
     for i in 0..fl.expr_ids.len() {
+        if said_value { break }
         if u.exprs[fl.expr_ids[i]] is .Member { base, field } {
             let text = slithered.ast.Unit.text_of(u, fl.expr_ids[i])
             if text == "msg.value" && in_loop_line(fl, fl.expr_lines[i]) {
+                said_value = true
                 emit(mut out, ctx, "msg-value-loop", "msg.value is used inside a loop", .High, .Medium,
                     fl.expr_lines[i],
                     "`msg.value` keeps its full value on every iteration, so the same ether is counted repeatedly.")
-                break
             }
         }
+    }
+    // A helper called from inside the loop that reads `msg.value` is the same bug.
+    for k in 0..fl.calls.len() {
+        if said_value { break }
+        let call = fl.calls[k]
+        if !call.in_loop { continue }
+        let .Some(s) = slithered.summary.for_call(c, summaries, call) else { continue }
+        if !s.uses_msg_value { continue }
+        said_value = true
+        emit(mut out, ctx, "msg-value-loop", "msg.value is used inside a loop", .High, .Medium,
+            call.line,
+            "`${call.name}` reads `msg.value` and runs once per iteration, so the same ether is counted repeatedly.")
     }
 }
 
@@ -1844,16 +1922,48 @@ priv fn check_access_gap(
     c: slithered.ast.Contract,
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
+    summaries: Vec<slithered.summary.Summary>,
     ctx: Ctx,
     guarded: bool,
     exposed: bool,
     mut out: Vec<Finding>,
 ) {
     if !exposed || f.is_constructor { return }
+    let written: Vec<slithered.flow.Write> = []
     for w in 0..fl.writes.len() {
-        let write = fl.writes[w]
+        written.push(slithered.flow.Write {
+            name: fl.writes[w].name.clone(),
+            target: fl.writes[w].target.clone(),
+            value: fl.writes[w].value.clone(),
+            line: fl.writes[w].line,
+            in_loop: fl.writes[w].in_loop,
+            order: fl.writes[w].order,
+        })
+    }
+    // A setter that delegates the write to a helper is still a setter.
+    for k in 0..fl.calls.len() {
+        let .Some(s) = slithered.summary.for_call(c, summaries, fl.calls[k]) else { continue }
+        for i in 0..s.writes.len() {
+            let name: str = s.writes[i]
+            written.push(slithered.flow.Write {
+                name: name.clone(),
+                target: name.clone(),
+                value: "",
+                line: fl.calls[k].line,
+                in_loop: false,
+                order: fl.calls[k].order,
+            })
+        }
+    }
+    for w in 0..written.len() {
+        let write = written[w]
         if !is_state(c, write.name) { continue }
-        if !is_privileged_name(write.name) { continue }
+        // A per-user mapping (`_allowances[owner][spender]`, `_operatorApprovals`) is
+        // ordinary application state, not a privileged switch, however it is named.
+        if !can_be_constant(state_type(c, write.name)) { continue }
+        if !is_privileged_name(write.name) && !is_privileged_name(field_part(write.target)) {
+            continue
+        }
         if !guarded {
             emit(mut out, ctx, "unprotected-critical-write", "Privileged state is written with no access control",
                 .High, .Medium, write.line,
@@ -1885,6 +1995,26 @@ priv fn checks_a_signature(fl: slithered.flow.Flow) -> bool {
         if name.starts_with("_validate") || name.contains("Signature") { return true }
     }
     false
+}
+
+/// The member fields of a target, with index keys dropped: index keys are argument names and
+/// say nothing about what the slot is.
+priv fn field_part(target: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    for i in 0..target.len() {
+        let ch: u8 = target.byte(i)
+        if ch == '[' {
+            depth += 1
+            continue
+        }
+        if ch == ']' {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth == 0 { out.push(target[i..i + 1]) }
+    }
+    out
 }
 
 const PRIVILEGED: [str; 9] = [
@@ -1945,6 +2075,15 @@ pub fn has_access_control(
     for i in 0..fl.expr_ids.len() {
         if is_sender_check(u, fl.expr_ids[i]) { return true }
     }
+    // `_checkOwner()`, `_checkRole(...)`, `_validateStateBitmap(...)`: the convention for an
+    // authorization helper that reverts instead of returning a bool.
+    for i in 0..fl.calls.len() {
+        let name: str = fl.calls[i].name
+        if name.starts_with("_check") || name.starts_with("_validate")
+            || name.starts_with("_require") || name.starts_with("_authorize") {
+            return true
+        }
+    }
     false
 }
 
@@ -1953,10 +2092,15 @@ priv fn is_sender_check(u: slithered.ast.Unit, id: u64) -> bool {
         if op is .Eq | .Ne {
             let a = slithered.ast.Unit.text_of(u, lhs)
             let b = slithered.ast.Unit.text_of(u, rhs)
-            if a == "msg.sender" || b == "msg.sender" { return true }
+            if names_the_sender(a) || names_the_sender(b) { return true }
         }
     }
     false
+}
+
+/// `msg.sender`, or the `_msgSender()` wrapper every Context-based contract uses for it.
+priv fn names_the_sender(text: str) -> bool {
+    text == "msg.sender" || text == "_msgSender()" || text == "_checkOwner()"
 }
 
 /// A name is parameter-derived when its root is one of the function's parameters.

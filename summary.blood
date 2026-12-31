@@ -1,0 +1,205 @@
+namespace slithered.summary
+
+/// What calling a function does, so a caller does not have to look inside it.
+pub struct Summary {
+    pub name: str
+    pub writes: Vec<str>
+    pub reads: Vec<str>
+    pub external_call: bool
+    pub sends_value: bool
+    pub gas_capped: bool
+    pub sender_guard: bool
+    pub destroys: bool
+    pub uses_msg_value: bool
+    pub return_taint: u32
+    pub emits: bool
+}
+
+priv fn empty(name: str) -> Summary {
+    Summary {
+        name: name.clone(),
+        writes: [],
+        reads: [],
+        external_call: false,
+        sends_value: false,
+        gas_capped: false,
+        sender_guard: false,
+        destroys: false,
+        uses_msg_value: false,
+        return_taint: slithered.taint.NONE,
+        emits: false,
+    }
+}
+
+/// A summary per function of the contract, in the same order as `c.funcs`, iterated until
+/// callee facts stop changing. Direct internal calls only: a call through an interface leaves
+/// the contract and is accounted for as an external call instead.
+pub fn of_contract(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    storage: Map<str, u32>,
+) -> Vec<Summary> {
+    let out: Vec<Summary> = []
+    for i in 0..c.funcs.len() {
+        out.push(empty(c.funcs[i].name))
+    }
+    // Three rounds is enough for the call depths Solidity contracts actually use; a cycle
+    // simply stops contributing once nothing new is added.
+    loop (round: u64 = 0) {
+        if round >= 3 { break }
+        let changed = false
+        for i in 0..c.funcs.len() {
+            if i >= flows.len() { break }
+            if refresh(u, c, c.funcs[i], flows[i], storage, i, mut out) { changed = true }
+        }
+        if !changed { break }
+        continue(round + 1)
+    }
+    out
+}
+
+priv fn refresh(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    storage: Map<str, u32>,
+    at: u64,
+    mut all: Vec<Summary>,
+) -> bool {
+    let next = empty(f.name)
+    let env = slithered.taint.Env.of(u, c, f, [], storage)
+
+    for w in 0..fl.writes.len() {
+        let name: str = fl.writes[w].name
+        if slithered.detect.is_state(c, name) && !has_text(next.writes, name) {
+            next.writes.push(name.clone())
+        }
+    }
+    for r in 0..fl.reads.len() {
+        let name: str = fl.reads[r]
+        if !has_text(next.reads, name) { next.reads.push(name.clone()) }
+    }
+    next.emits = fl.emits > 0
+    next.uses_msg_value = slithered.flow.Flow.reads_name(fl, "msg.value")
+    next.sender_guard = slithered.detect.has_access_control(u, c, f, fl)
+    if f.returns.len() > 0 { next.return_taint = returned_taint(u, env, f) }
+
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if call.name == "selfdestruct" || call.name == "suicide" { next.destroys = true }
+        if slithered.flow.Call.is_external(call) {
+            next.external_call = true
+            if slithered.flow.Call.sends_value(call) { next.sends_value = true }
+            if slithered.flow.Call.gas_capped(call) { next.gas_capped = true }
+            continue
+        }
+        // A direct call to a sibling function: take on whatever it does.
+        if call.base != "" { continue }
+        let .Some(callee) = index_of(c, call.name) else { continue }
+        if callee == at { continue }
+        let inner = all[callee]
+        if inner.external_call { next.external_call = true }
+        if inner.sends_value { next.sends_value = true }
+        if inner.gas_capped { next.gas_capped = true }
+        if inner.destroys { next.destroys = true }
+        if inner.uses_msg_value { next.uses_msg_value = true }
+        if inner.sender_guard { next.sender_guard = true }
+        if inner.emits { next.emits = true }
+        next.return_taint |= inner.return_taint
+        for w in 0..inner.writes.len() {
+            let name: str = inner.writes[w]
+            if !has_text(next.writes, name) { next.writes.push(name.clone()) }
+        }
+        for r in 0..inner.reads.len() {
+            let name: str = inner.reads[r]
+            if !has_text(next.reads, name) { next.reads.push(name.clone()) }
+        }
+    }
+
+    let before = all[at]
+    let same = before.external_call == next.external_call
+        && before.sends_value == next.sends_value
+        && before.gas_capped == next.gas_capped
+        && before.destroys == next.destroys
+        && before.uses_msg_value == next.uses_msg_value
+        && before.sender_guard == next.sender_guard
+        && before.emits == next.emits
+        && before.return_taint == next.return_taint
+        && before.writes.len() == next.writes.len()
+        && before.reads.len() == next.reads.len()
+    let _ = std.mem.replace(mut all[at], move next)
+    !same
+}
+
+/// The flow of whatever the function returns.
+priv fn returned_taint(
+    u: slithered.ast.Unit,
+    env: slithered.taint.Env,
+    f: slithered.ast.Func,
+) -> u32 {
+    let bits = slithered.taint.NONE
+    collect_returns(u, env, f.body, mut bits, 0)
+    bits
+}
+
+priv fn collect_returns(
+    u: slithered.ast.Unit,
+    env: slithered.taint.Env,
+    body: Vec<u64>,
+    mut bits: u32,
+    depth: u64,
+) {
+    if depth > 16 { return }
+    for i in 0..body.len() {
+        match u.stmts[body[i]] {
+            .Return { value, line } => {
+                if value is .Some(x) { bits |= slithered.taint.Env.taint(env, u, x) }
+            },
+            .If { cond, then_body, else_body, line } => {
+                collect_returns(u, env, then_body, mut bits, depth + 1)
+                collect_returns(u, env, else_body, mut bits, depth + 1)
+            },
+            .Block { body: inner, line } => collect_returns(u, env, inner, mut bits, depth + 1),
+            .Unchecked { body: inner, line } => collect_returns(u, env, inner, mut bits, depth + 1),
+            .While { cond, body: inner, line } => {
+                collect_returns(u, env, inner, mut bits, depth + 1)
+            },
+            .For { init, cond, step, body: inner, line } => {
+                collect_returns(u, env, inner, mut bits, depth + 1)
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn index_of(c: slithered.ast.Contract, name: str) -> Option<u64> {
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The summary of the function a call names, when it is a sibling of this contract.
+pub fn for_call(
+    c: slithered.ast.Contract,
+    all: Vec<Summary>,
+    call: slithered.flow.Call,
+) -> Option<view Summary> from { all } {
+    if call.base != "" { return .None }
+    let .Some(i) = index_of(c, call.name) else { return .None }
+    if i >= all.len() { return .None }
+    all.get_view(i)
+}
+
+pub fn has_text(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        let x: str = xs[i]
+        if x == needle { return true }
+    }
+    false
+}
+
+/// State the function writes, directly or through anything it calls.
+pub fn Summary.writes_state(s: Summary, name: str) -> bool { has_text(s.writes, name) }

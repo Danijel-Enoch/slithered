@@ -1,0 +1,126 @@
+namespace slithered.summary
+
+priv fn summaries_of(src: str) -> (slithered.ast.Contract, Vec<Summary>) {
+    let u = slithered.parse.file("t.sol", src)
+    // The file may declare an interface first, so pick the contract under test by name.
+    let target = u.contracts[0]
+    for i in 0..u.contracts.len() {
+        if u.contracts[i].name == "C" { target = u.contracts[i] }
+    }
+    let c = slithered.ast.Unit.flattened(u, target)
+    let flows: Vec<slithered.flow.Flow> = []
+    for i in 0..c.funcs.len() {
+        flows.push(slithered.flow.Flow.of(u, c.funcs[i]))
+    }
+    let storage = slithered.taint.storage_flows(u, c)
+    (c, of_contract(u, c, flows, storage))
+}
+
+priv fn pick(c: slithered.ast.Contract, all: Vec<Summary>, name: str) -> Summary {
+    let .Some(i) = index_of(c, name) else { return all[0].clone() }
+    all[i].clone()
+}
+
+test "a caller takes on what its helper does" {
+    let pair = summaries_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) public bal;
+    function _send(address to, uint256 amt) internal {
+        (bool ok, ) = to.call{value: amt}("");
+        require(ok);
+    }
+    function _zero(address a) internal { bal[a] = 0; }
+    function withdraw() external {
+        uint256 amt = bal[msg.sender];
+        _send(msg.sender, amt);
+        _zero(msg.sender);
+    }
+}
+""")
+    let w = pick(pair.0, pair.1, "withdraw")
+    assert w.external_call
+    assert w.sends_value
+    assert Summary.writes_state(w, "bal")
+    // The helper itself reports only its own work.
+    let z = pick(pair.0, pair.1, "_zero")
+    assert !z.external_call
+    assert Summary.writes_state(z, "bal")
+}
+
+test "a guard in a helper counts for the caller" {
+    let pair = summaries_of("""
+pragma solidity 0.8.20;
+contract C {
+    address public owner;
+    uint256 public n;
+    function _auth() internal view { require(msg.sender == owner, "no"); }
+    function bump() external { _auth(); n += 1; }
+    function open() external { n += 1; }
+}
+""")
+    assert pick(pair.0, pair.1, "bump").sender_guard
+    assert !pick(pair.0, pair.1, "open").sender_guard
+}
+
+test "destruction and msg.value travel up through calls" {
+    let pair = summaries_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) public credit;
+    function _die() internal { selfdestruct(payable(msg.sender)); }
+    function kill() external { _die(); }
+    function _credit(address a) internal { credit[a] += msg.value; }
+    function fund(address a) external payable { _credit(a); }
+    function plain() external { credit[msg.sender] = 1; }
+}
+""")
+    assert pick(pair.0, pair.1, "kill").destroys
+    assert pick(pair.0, pair.1, "fund").uses_msg_value
+    assert !pick(pair.0, pair.1, "plain").uses_msg_value
+    assert !pick(pair.0, pair.1, "plain").destroys
+}
+
+test "the flow of a returned value is carried to the caller" {
+    let pair = summaries_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 private seed;
+    function reseed() external { seed = block.prevrandao; }
+    function _draw() internal view returns (uint256) { return seed; }
+    function pick() external view returns (uint256) { return _draw() % 6; }
+}
+""")
+    let draw = pick(pair.0, pair.1, "_draw")
+    assert slithered.taint.has(draw.return_taint, slithered.taint.BLOCK)
+}
+
+test "recursion settles instead of spinning" {
+    let pair = summaries_of("""
+pragma solidity 0.8.20;
+contract C {
+    uint256 public n;
+    function a() public { n += 1; b(); }
+    function b() public { n += 2; a(); }
+}
+""")
+    assert Summary.writes_state(pick(pair.0, pair.1, "a"), "n")
+    assert Summary.writes_state(pick(pair.0, pair.1, "b"), "n")
+}
+
+test "a call through an interface is external, not a sibling" {
+    let pair = summaries_of("""
+pragma solidity 0.8.20;
+interface IOther { function poke() external; }
+contract C {
+    IOther public other;
+    uint256 public n;
+    function poke() external { n += 1; }
+    function go() external { other.poke(); }
+}
+""")
+    // `other.poke()` leaves the contract even though a local `poke` exists.
+    let go = pick(pair.0, pair.1, "go")
+    assert go.external_call
+    assert !Summary.writes_state(go, "n")
+}

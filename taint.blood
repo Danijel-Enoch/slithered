@@ -227,6 +227,8 @@ priv fn taint_at(e: Env, u: slithered.ast.Unit, id: u64, depth: u64) -> u32 {
             }
             // A cast, a hash or an encode just carries its arguments' taint through.
             if is_passthrough(name) { return bits }
+            // The Context wrapper is msg.sender.
+            if name == "_msgSender" { return SENDER }
             if name == "blockhash" { return BLOCK | bits }
             if slithered.ast.Unit.callee_base(u, callee) != "" {
                 return CALL_RETURN | bits
