@@ -1,0 +1,2 @@
+{"rule": "unchecked-lowlevel", "severity": "Medium",
+ "why": "a raw call whose success flag nothing reads"}

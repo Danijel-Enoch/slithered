@@ -1,0 +1,2 @@
+{"rule": "unchecked-transfer", "severity": "High",
+ "why": "an ERC-20 transfer whose boolean return value nothing reads"}

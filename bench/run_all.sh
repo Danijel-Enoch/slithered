@@ -7,6 +7,12 @@ cd "$(dirname "$0")/.."
 CORPUS_EXTRA="${1:-}"   # optional: a third-party tree of .sol files
 
 echo "=============================================================="
+echo " 0. mutation robustness — is a bug still found when it moves?"
+echo "=============================================================="
+python3 bench/mutations.py
+
+echo
+echo "=============================================================="
 echo " 1. detect vs slither — purpose-built 0.8 corpus"
 echo "=============================================================="
 SOLC=0.8.20 python3 bench/compare_detect.py bench/corpus

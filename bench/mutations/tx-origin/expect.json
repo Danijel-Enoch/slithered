@@ -1,0 +1,1 @@
+{"rule": "tx-origin", "severity": "Medium", "why": "authorization decided from tx.origin"}

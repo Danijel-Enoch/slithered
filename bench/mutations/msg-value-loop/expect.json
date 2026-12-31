@@ -1,0 +1,2 @@
+{"rule": "msg-value-loop", "severity": "High",
+ "why": "msg.value keeps its full value on every iteration, so the same ether is counted twice"}

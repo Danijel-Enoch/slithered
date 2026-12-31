@@ -1,0 +1,1 @@
+{"rule": "weak-prng", "severity": "High", "why": "randomness derived from block data"}

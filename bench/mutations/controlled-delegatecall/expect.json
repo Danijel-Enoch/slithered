@@ -1,0 +1,2 @@
+{"rule": "controlled-delegatecall", "severity": "High",
+ "why": "delegatecall to an address the caller chooses, directly or through storage"}

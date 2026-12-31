@@ -1,0 +1,2 @@
+{"rule": "reentrancy-eth", "severity": "High",
+ "why": "state the function already read is written only after a value-sending external call"}

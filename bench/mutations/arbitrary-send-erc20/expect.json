@@ -1,0 +1,2 @@
+{"rule": "arbitrary-send-erc20", "severity": "High",
+ "why": "tokens pulled from an address the caller names, with no guard and no signature check"}

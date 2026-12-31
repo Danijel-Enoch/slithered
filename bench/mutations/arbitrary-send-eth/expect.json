@@ -1,0 +1,2 @@
+{"rule": "arbitrary-send-eth", "severity": "High",
+ "why": "a value transfer whose destination comes from the caller, with no access control"}

@@ -1,0 +1,2 @@
+{"rule": "unprotected-critical-write", "severity": "High",
+ "why": "privileged state written with no access control"}
