@@ -101,7 +101,7 @@ priv fn walk_stmt(
         .VarDecl { ty, name, init, line } => {
             if name == "" { return }
             let bits = if init is .Some(x) { Env.taint(e, u, x) } else { CONST }
-            Env.set(mut e, name.clone(), bits)
+            Env.set(mut e, name, bits)
         },
         .Assign { target, op, value, line } => {
             let rhs = Env.taint(e, u, value)
@@ -259,7 +259,7 @@ pub fn storage_flows(
     let empty: Map<str, u32> = Map.new()
     for i in 0..c.funcs.len() {
         let f = c.funcs[i]
-        let bare = Env.of(u, c, f, [], empty.clone())
+        let bare = Env.of(u, c, f, [], empty)
         // A constructor argument is deployment configuration, not something a later caller
         // picks, so it must not make a slot read as caller-chosen.
         let mask = if f.is_constructor || f.name == c.name { ~PARAM } else { ~NONE }
