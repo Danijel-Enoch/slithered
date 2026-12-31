@@ -44,6 +44,9 @@ pub fn of_contract(
     for i in 0..c.funcs.len() {
         out.push(empty(c.funcs[i].name))
     }
+    // What each function hands back, grown alongside the summaries so that a caller's taint
+    // can see through a call to a sibling.
+    let returns: Map<str, u32> = Map.new()
     // Three rounds is enough for the call depths Solidity contracts actually use; a cycle
     // simply stops contributing once nothing new is added.
     loop (round: u64 = 0) {
@@ -51,7 +54,11 @@ pub fn of_contract(
         let changed = false
         for i in 0..c.funcs.len() {
             if i >= flows.len() { break }
-            if refresh(u, c, c.funcs[i], flows[i], storage, i, mut out) { changed = true }
+            if refresh(u, c, c.funcs[i], flows[i], storage, returns, i, mut out) {
+                changed = true
+            }
+            let name: str = c.funcs[i].name
+            if name != "" { returns.insert(name.clone(), out[i].return_taint) }
         }
         if !changed { break }
         continue(round + 1)
@@ -65,11 +72,12 @@ priv fn refresh(
     f: slithered.ast.Func,
     fl: slithered.flow.Flow,
     storage: Map<str, u32>,
+    returns: Map<str, u32>,
     at: u64,
     mut all: Vec<Summary>,
 ) -> bool {
     let next = empty(f.name)
-    let env = slithered.taint.Env.of(u, c, f, [], storage)
+    let env = slithered.taint.Env.of(u, c, f, [], storage, returns)
 
     for w in 0..fl.writes.len() {
         let name: str = fl.writes[w].name

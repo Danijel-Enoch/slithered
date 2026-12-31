@@ -39,7 +39,7 @@ Corpora:
 | `bench/corpus` | 10 contracts, Solidity 0.8, written for this comparison | one clean instance of each vulnerability class |
 | [`crytic/not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts) | 25 files, Solidity 0.4 | written by Slither's own authors, so it cannot be tuned in slithered's favour |
 | [`OpenZeppelin/openzeppelin-contracts`](https://github.com/OpenZeppelin/openzeppelin-contracts) `contracts/` | 264 files | audited production code: a false-positive test, not a bug-finding one |
-| `bench/mutations` | 11 patterns, 55 files | one bug per pattern in four positions, plus a known-safe twin |
+| `bench/mutations` | 11 patterns, 56 files | one bug per pattern in four positions, plus a known-safe twin |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
 
@@ -93,6 +93,11 @@ Two engine layers were built to close that gap:
   whether it reaches an external call, whether that call sends ether or is gas-capped, whether
   it destroys the contract, whether it reads `msg.value`, whether it checks the sender, and the
   flow of what it returns. Iterated until callee facts stop changing; cycles settle.
+
+The two feed each other: the summary of what a function returns is grown alongside the taint
+envs that compute it, so a caller's flow can see through a call to a sibling. That is what makes
+`uint roll = random(100); if (roll % 10 == 0)` a weak-prng finding when `random` is the function
+that touches the block data.
 
 ## 2. `detect` vs slither
 
@@ -211,11 +216,9 @@ weak-prng                                 3          3
 
 </details>
 
-**No detector class slither reports that slithered misses**, including the ones that matter
-most: `reentrancy-eth` 4 vs 4, `uninitialized-storage` 1 vs 1, `encode-packed-collision` 1 vs 1,
-`dead-code` 1 vs 1. `weak-prng` is 2 vs 3: the one slithered loses needs a block-derived value
-returned from an internal call and then reduced into a range by the caller, which the summary
-layer records but the rule does not yet consult.
+**No detector class slither reports that slithered misses**, and none where it reports fewer,
+including the ones that matter most: `reentrancy-eth` 4 vs 4, `weak-prng` 3 vs 3,
+`uninitialized-storage` 1 vs 1, `encode-packed-collision` 1 vs 1, `dead-code` 1 vs 1.
 
 Read the differences carefully rather than as a scoreboard:
 

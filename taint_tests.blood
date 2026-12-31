@@ -1,15 +1,17 @@
 namespace slithered.taint
 
+priv fn no_returns() -> Map<str, u32> { Map.new() }
+
 priv fn env_for(src: str, fname: str) -> (slithered.ast.Unit, Env) {
     let u = slithered.parse.file("t.sol", src)
     let c = slithered.ast.Unit.flattened(u, u.contracts[0])
     let flows = storage_flows(u, c)
     for i in 0..c.funcs.len() {
         if c.funcs[i].name == fname {
-            return (u, Env.of(u, c, c.funcs[i], [], flows))
+            return (u, Env.of(u, c, c.funcs[i], [], flows, no_returns()))
         }
     }
-    (u, Env.of(u, c, c.funcs[0], [], flows))
+    (u, Env.of(u, c, c.funcs[0], [], flows, no_returns()))
 }
 
 /// The taint of the last statement's value, for a one-expression probe.
@@ -71,7 +73,7 @@ contract C {
     let checked: u64 = 0
     for i in 0..c.funcs.len() {
         let f = c.funcs[i]
-        let e = Env.of(u, c, f, [], flows)
+        let e = Env.of(u, c, f, [], flows, no_returns())
         let bits = taint_of_last(u, e, f.name)
         checked += match f.name {
             "s" => {
@@ -144,7 +146,7 @@ contract C {
     let unguarded: Vec<str> = ["impl"]
     for i in 0..c.funcs.len() {
         if c.funcs[i].name != "read" { continue }
-        let e = Env.of(u, c, c.funcs[i], unguarded, flows)
+        let e = Env.of(u, c, c.funcs[i], unguarded, flows, no_returns())
         let bits = taint_of_last(u, e, "read")
         assert has(bits, UNPROTECTED)
         assert has(bits, CALLER_CHOSEN)
@@ -165,4 +167,50 @@ test "the flow description reads as prose" {
     assert show(NONE) == "constant"
     assert show(PARAM) == "param"
     assert show(PARAM | BLOCK) == "param + block data"
+}
+
+test "a sibling's return value carries what its body read" {
+    let u = slithered.parse.file("t.sol", """
+pragma solidity 0.8.20;
+contract C {
+    function _seed() private view returns (uint256) {
+        return uint256(keccak256(abi.encodePacked(block.timestamp)));
+    }
+    function plain(uint256 x) private pure returns (uint256) { return x + 1; }
+    function roll() external view returns (uint256) { return _seed() % 6; }
+    function tame(uint256 x) external pure returns (uint256) { return plain(x) % 6; }
+}
+""")
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let flows: Vec<slithered.flow.Flow> = []
+    for i in 0..c.funcs.len() {
+        flows.push(slithered.flow.Flow.of(u, c.funcs[i]))
+    }
+    let storage = storage_flows(u, c)
+    let sums = slithered.summary.of_contract(u, c, flows, storage)
+    let returns: Map<str, u32> = Map.new()
+    for i in 0..sums.len() {
+        returns.insert(sums[i].name.clone(), sums[i].return_taint)
+    }
+    let checked: u64 = 0
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        let e = Env.of(u, c, f, [], storage, returns)
+        let bits = taint_of_last(u, e, f.name)
+        checked += match f.name {
+            // Reading through `_seed()` must see the block data its body read.
+            "roll" => {
+                assert has(bits, BLOCK)
+                1
+            },
+            // A helper that only does arithmetic on its argument carries no block data.
+            "tame" => {
+                assert !has(bits, BLOCK)
+                assert has(bits, PARAM)
+                1
+            },
+            _ => 0,
+        }
+    }
+    assert checked == 2
 }

@@ -10,7 +10,7 @@ tx-origin                      Medi          ...    1.00    1.00     ok
 unchecked-lowlevel             Medi          ...    1.00    1.00     ok
 unchecked-transfer             High          ...    1.00    1.00     ok
 unprotected-critical-write     High          ...    1.00    1.00     ok
-weak-prng                      High          ...    1.00    1.00     ok
+weak-prng                      High         ....    1.00    1.00     ok
 --------------------------------------------------------------------------
 TOTAL                                               1.00    1.00
 

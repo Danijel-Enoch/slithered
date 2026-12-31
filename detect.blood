@@ -218,9 +218,14 @@ priv fn contract(
     // What each function does including everything it calls, so a bug laundered into a helper
     // is still the caller's bug.
     let summaries = slithered.summary.of_contract(u, c, flows, storage_flows)
+    let returns: Map<str, u32> = Map.new()
+    for i in 0..summaries.len() {
+        let name: str = summaries[i].name
+        if name != "" { returns.insert(name.clone(), summaries[i].return_taint) }
+    }
     for i in 0..own.funcs.len() {
         if i >= flows.len() { break }
-        let env = slithered.taint.Env.of(u, c, c.funcs[i], unprotected, storage_flows)
+        let env = slithered.taint.Env.of(u, c, c.funcs[i], unprotected, storage_flows, returns)
         func(u, c, c.funcs[i], flows[i], env, summaries, reachable, mut out)
     }
     check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)

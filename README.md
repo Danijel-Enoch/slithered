@@ -18,7 +18,7 @@ program.
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test      # 93 tests
+blood test      # 94 tests
 blood lint      # 0 findings
 blood build     # -> ./slithered
 ```

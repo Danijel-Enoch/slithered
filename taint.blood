@@ -40,6 +40,7 @@ pub struct Env {
     priv state: Vec<str>
     priv unprotected: Vec<str>
     priv storage: Map<str, u32>
+    priv returns: Map<str, u32>
 }
 
 /// Builds the flow facts for one function. `unprotected` names the state variables that some
@@ -51,6 +52,7 @@ pub fn Env.of(
     f: slithered.ast.Func,
     unprotected: Vec<str>,
     storage: Map<str, u32>,
+    returns: Map<str, u32>,
 ) -> Env {
     let params: Vec<str> = []
     for i in 0..f.params.len() {
@@ -66,6 +68,7 @@ pub fn Env.of(
         state,
         unprotected: unprotected.clone(),
         storage: storage.clone(),
+        returns: returns.clone(),
     }
     for i in 0..params.len() {
         let name: str = params[i]
@@ -233,7 +236,10 @@ priv fn taint_at(e: Env, u: slithered.ast.Unit, id: u64, depth: u64) -> u32 {
             if slithered.ast.Unit.callee_base(u, callee) != "" {
                 return CALL_RETURN | bits
             }
-            CALL_RETURN | bits
+            // A sibling function hands back whatever its own body let through, so
+            // `roll = random(100)` carries the block data `random` read.
+            let from_callee = e.returns.lookup(name) ?? NONE
+            CALL_RETURN | bits | from_callee
         },
     }
 }
@@ -261,7 +267,7 @@ pub fn storage_flows(
     let empty: Map<str, u32> = Map.new()
     for i in 0..c.funcs.len() {
         let f = c.funcs[i]
-        let bare = Env.of(u, c, f, [], empty)
+        let bare = Env.of(u, c, f, [], empty, empty)
         // A constructor argument is deployment configuration, not something a later caller
         // picks, so it must not make a slot read as caller-chosen.
         let mask = if f.is_constructor || f.name == c.name { ~PARAM } else { ~NONE }
@@ -272,7 +278,14 @@ pub fn storage_flows(
         let v = c.state[i]
         if v.name == "" { continue }
         if v.init is .Some(x) {
-            let bare = Env { vars: Map.new(), params: [], state: [], unprotected: [], storage: empty.clone() }
+            let bare = Env {
+                vars: Map.new(),
+                params: [],
+                state: [],
+                unprotected: [],
+                storage: empty.clone(),
+                returns: empty.clone(),
+            }
             let bits = Env.taint(bare, u, x)
             let before = acc.lookup(v.name.clone()) ?? NONE
             acc.insert(v.name.clone(), before | bits)
