@@ -18,7 +18,7 @@ program.
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test      # 94 tests
+blood test      # 98 tests
 blood lint      # 0 findings
 blood build     # -> ./slithered
 ```
@@ -174,7 +174,7 @@ Reproduce with `./bench/run_all.sh`.
 | **detect** vs slither — [`not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts), 25 files, Solidity 0.4 | 385 findings, 21.2 s, 4 files failed to compile | 600 findings, 0.14 s, 0 failed |
 | **fuzz** vs echidna — 4 property contracts | 3/4 correct, 17.8 s | 4/4 correct, 0.08 s |
 | **prove** vs halmos — 11 symbolic checks | 10/11 correct, 2.6 s | 11/11 correct, 0.01 s |
-| false positives on OpenZeppelin, 264 audited files | — | 12 High, 24 Medium |
+| false positives on 8 audited codebases, 744 files | — | 50 High, 65 Medium |
 
 On both detect corpora there is **no detector class slither reports that slithered misses**.
 

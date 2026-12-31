@@ -508,7 +508,7 @@ priv fn func(
     check_loops(u, c, f, fl, summaries, ctx, mut out)
     check_zero_address(u, c, f, fl, ctx, mut out)
     check_shadowing(c, f, fl, ctx, mut out)
-    check_expr_patterns(u, env, fl, ctx, mut out)
+    check_expr_patterns(u, c, env, fl, ctx, mut out)
     check_dangerous_equality(u, f, fl, ctx, mut out)
     check_assembly(u, f, fl, ctx, mut out)
     check_deprecated(u, fl, ctx, mut out)
@@ -553,15 +553,17 @@ priv fn check_reentrancy(
     mut out: Vec<Finding>,
 ) {
     if has_modifier_like(f, "nonreentrant") { return }
-    let handled: Vec<str> = []
+    let said_dangerous = false
+    let said_benign = false
+    let said_events = false
     for k in 0..fl.calls.len() {
         let call = fl.calls[k]
         // A helper that makes the call counts as making it here.
         let inner = slithered.summary.for_call(c, summaries, call)
         let through_helper = inner is .Some(s) && s.external_call
-        if !slithered.flow.Call.is_external(call) && !through_helper { continue }
+        if !leaves_contract(u, c, fl, call) && !through_helper { continue }
+        if said_dangerous && said_benign && said_events { break }
         let target = if through_helper { "${call.name}()" } else { call_text(call) }
-        if seen_name(handled, target) { continue }
         let sends = slithered.flow.Call.sends_value(call)
             || (inner is .Some(s2) && s2.sends_value)
         let capped = slithered.flow.Call.gas_capped(call)
@@ -596,9 +598,13 @@ priv fn check_reentrancy(
                 }
             }
         }
-        let after_emit = emits_after(fl, call.order)
+        let after_emit = emits_after(fl, call.order) && !said_events
+        if said_dangerous { dangerous.clear() }
+        if said_benign { benign.clear() }
         if dangerous.len() == 0 && benign.len() == 0 && !after_emit { continue }
-        handled.push(target.clone())
+        if dangerous.len() > 0 { said_dangerous = true }
+        if benign.len() > 0 { said_benign = true }
+        if after_emit { said_events = true }
         if dangerous.len() > 0 {
             let names = std.text.join(dangerous, ", ")
             if capped {
@@ -634,6 +640,38 @@ priv fn emits_after(fl: slithered.flow.Flow, order: u64) -> bool {
     for i in 0..fl.emit_orders.len() {
         if fl.emit_orders[i] > order { return true }
     }
+    false
+}
+
+/// A call that genuinely leaves this contract. `Call.is_external` cannot tell a library call
+/// from a method on another address, because it has no view of the contract: `UtilsLib.min(a, b)`
+/// has a receiver and no state variable behind it. A library runs in this contract's own context
+/// and cannot hand control to a stranger, so it is not an external call.
+pub fn leaves_contract(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    call: slithered.flow.Call,
+) -> bool {
+    if !slithered.flow.Call.is_external(call) { return false }
+    if slithered.flow.is_lowlevel(call.name) { return true }
+    if call.base == "" { return false }
+    // A receiver built from an expression (`IERC20(x).transfer(...)`) is an address.
+    if call.base.contains("(") || call.base.contains("[") || call.base.contains(".") {
+        return true
+    }
+    // A bare receiver that is a variable holds an address; one that is not is a type name.
+    if slithered.flow.Flow.type_of(fl, call.base) != "" { return true }
+    if is_state(c, call.base) { return true }
+    if names_a_library(u, call.base) { return false }
+    // An unknown capitalised bare name is a library or a contract used statically.
+    let first: u8 = call.base.byte(0)
+    !(first >= 'A' && first <= 'Z')
+}
+
+priv fn names_a_library(u: slithered.ast.Unit, name: str) -> bool {
+    let found = slithered.ast.Unit.contract(u, name)
+    if found is .Some(decl) { return decl.kind == "library" }
     false
 }
 
@@ -738,7 +776,7 @@ priv fn check_calls(
             emit(mut out, ctx, "low-level-calls", "Low-level call", .Informational, .High, call.line,
                 "`$target` bypasses the type checker: it cannot report a missing function and returns success for a call to an address with no code.")
         }
-        if call.in_loop && slithered.flow.Call.is_external(call) {
+        if call.in_loop && leaves_contract(u, c, fl, call) {
             emit(mut out, ctx, "calls-loop", "External call inside a loop", .Low, .Medium, call.line,
                 "`$target` runs once per iteration; one failing callee blocks the whole loop.")
         }
@@ -1412,7 +1450,7 @@ priv fn check_read_only_reentrancy(
         for k in 0..fl.calls.len() {
             let call = fl.calls[k]
             let inner = slithered.summary.for_call(c, summaries, call)
-            let reaches = slithered.flow.Call.is_external(call)
+            let reaches = leaves_contract(u, c, fl, call)
                 || (inner is .Some(s) && s.external_call)
             if !reaches { continue }
             for w in 0..fl.writes.len() {
@@ -1482,7 +1520,7 @@ priv fn check_cross_function_reentrancy(
         for k in 0..fl.calls.len() {
             let call = fl.calls[k]
             let inner = slithered.summary.for_call(c, summaries, call)
-            let reaches = slithered.flow.Call.is_external(call)
+            let reaches = leaves_contract(u, c, fl, call)
                 || (inner is .Some(s) && s.external_call)
             if !reaches { continue }
             for w in 0..fl.writes.len() {
@@ -2111,10 +2149,32 @@ priv fn check_encode_packed(
             if is_dynamic_arg(u, c, f, fl, call.args[a]) { dynamic += 1 }
         }
         if dynamic < 2 { continue }
+        // Ambiguous packing is only a problem when the bytes become a hash or a key. Building
+        // a config string or calldata out of them is what `encodePacked` is for.
+        if !feeds_a_hash(u, fl, call.callee) { continue }
         emit(mut out, ctx, "encode-packed-collision", "abi.encodePacked with several dynamic arguments",
             .High, .Medium, call.line,
             "`${f.name}` packs $dynamic dynamic values together, so different argument splits produce the same bytes and the same hash.")
     }
+}
+
+/// True when the result of this `encodePacked` reaches a hash in the same function.
+priv fn feeds_a_hash(
+    u: slithered.ast.Unit,
+    fl: slithered.flow.Flow,
+    callee: u64,
+) -> bool {
+    let packed = slithered.ast.Unit.text_of(u, callee)
+    for i in 0..fl.expr_ids.len() {
+        if u.exprs[fl.expr_ids[i]] is .Call { callee: outer, args, .. } {
+            let name = slithered.ast.Unit.callee_name(u, outer)
+            if name != "keccak256" && name != "sha256" && name != "sha3" { continue }
+            for a in 0..args.len() {
+                if slithered.ast.Unit.text_of(u, args[a]).contains(packed) { return true }
+            }
+        }
+    }
+    false
 }
 
 priv fn is_dynamic_arg(
@@ -2223,6 +2283,7 @@ priv fn mentions_any_param(f: slithered.ast.Func, text: str) -> bool {
 /// Expression-shaped rules: weak randomness, timestamps, rounding and `== true`.
 priv fn check_expr_patterns(
     u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
     env: slithered.taint.Env,
     fl: slithered.flow.Flow,
     ctx: Ctx,
@@ -2256,7 +2317,9 @@ priv fn check_expr_patterns(
                 }
                 if op is .Ge | .Lt {
                     let other = slithered.ast.Unit.text_of(u, rhs)
-                    if other == "0" {
+                    // Only a no-op for an unsigned value: `err < 0` on an `int256` is a real
+                    // check, and guessing when the type is unknown is how that gets missed.
+                    if other == "0" && is_unsigned_value(u, c, fl, lhs) {
                         let always = if op is .Ge { "always true" } else { "always false" }
                         emit(mut out, ctx, "tautology", "Comparison with zero is $always",
                             .Medium, .High, line,
@@ -2357,6 +2420,32 @@ priv fn manipulable_text(text: str, tainted: Vec<str>) -> bool {
         if name != "" && mentions_name(text, name) { return true }
     }
     false
+}
+
+/// True when the expression is known to hold an unsigned value.
+priv fn is_unsigned_value(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+    id: u64,
+) -> bool {
+    match u.exprs[id] {
+        .Name { name } => {
+            let declared = slithered.flow.Flow.type_of(fl, name)
+            let ty = if declared != "" { declared } else { state_type(c, name) }
+            word_head(ty).starts_with("uint")
+        },
+        .Member { base, field } => {
+            // `msg.value`, `block.timestamp`, `.balance` and `.length` are all unsigned.
+            let base_text = slithered.ast.Unit.text_of(u, base)
+            base_text == "msg" || base_text == "block" || field == "balance" || field == "length"
+        },
+        .Index { base, key } => is_unsigned_value(u, c, fl, base),
+        .Call { callee, args, .. } => {
+            word_head(slithered.ast.Unit.callee_name(u, callee)).starts_with("uint")
+        },
+        _ => false,
+    }
 }
 
 /// A division nested anywhere inside an arithmetic subtree.

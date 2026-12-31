@@ -21,6 +21,21 @@ test "fuzz and prove options reach the config" {
     assert cfg.max_paths == 12
 }
 
+test "test and script paths are skipped unless the caller says otherwise" {
+    let cfg = parse_args(["detect", "contracts"])
+    assert path_excluded(cfg, "src/tests/Foo.sol")
+    assert path_excluded(cfg, "src/Vault.t.sol")
+    assert path_excluded(cfg, "script/Deploy.s.sol")
+    // Verification and fuzzing harnesses are not deployed code.
+    assert path_excluded(cfg, "certora/harness/Symbolic.sol")
+    assert path_excluded(cfg, "audits/tob/contracts/crytic/echidna/E2E.sol")
+    assert !path_excluded(cfg, "src/Vault.sol")
+    // An explicit list replaces the default rather than adding to it.
+    let own = parse_args(["detect", "contracts", "--exclude-path", "vendor"])
+    assert !path_excluded(own, "src/Vault.t.sol")
+    assert path_excluded(own, "vendor/Thing.sol")
+}
+
 test "the verify flag reaches the config" {
     assert parse_args(["detect", "a.sol", "--verify"]).verify
     assert !parse_args(["detect", "a.sol"]).verify

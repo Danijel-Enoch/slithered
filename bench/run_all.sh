@@ -25,6 +25,14 @@ if [ -n "$CORPUS_EXTRA" ]; then
   python3 bench/compare_corpus.py "$CORPUS_EXTRA" 0.4.25
 fi
 
+if [ -n "${FP_CORPUS:-}" ]; then
+  echo
+  echo "=============================================================="
+  echo " 2b. false-positive gate — audited production code"
+  echo "=============================================================="
+  python3 bench/fp_gate.py "$FP_CORPUS"
+fi
+
 echo
 echo "=============================================================="
 echo " 3. fuzz vs echidna"

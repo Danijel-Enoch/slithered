@@ -171,3 +171,26 @@ test "parse keeps gas and value modifiers together" {
     assert fl.calls[0].name == "call"
     assert fl.calls[0].with_value
 }
+
+test "parse reads named arguments without losing the function body" {
+    let u = file("named.sol", """
+pragma solidity 0.8.20;
+contract C {
+    struct TokenData { string symbol; address tokenAddress; }
+    address public owner;
+    function all(address[] memory reserves) public pure returns (TokenData[] memory) {
+        TokenData[] memory out = new TokenData[](reserves.length);
+        for (uint256 i = 0; i < reserves.length; i++) {
+            out[i] = TokenData({symbol: "X", tokenAddress: reserves[i]});
+        }
+        return out;
+    }
+}
+""")
+    let c = u.contracts[0]
+    // The body must not leak into the contract as invented state variables.
+    assert c.state.len() == 1
+    assert c.state[0].name == "owner"
+    assert c.funcs.len() == 1
+    assert c.funcs[0].name == "all"
+}

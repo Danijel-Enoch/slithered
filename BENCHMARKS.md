@@ -13,9 +13,14 @@ The second and third corpora below are third-party; clone them first:
 
 ```sh
 git clone --depth 1 https://github.com/crytic/not-so-smart-contracts
-git clone --depth 1 https://github.com/OpenZeppelin/openzeppelin-contracts
-./bench/run_all.sh not-so-smart-contracts         # sections 0-2
-./slithered detect openzeppelin-contracts/contracts --json   # section 3
+mkdir audited && cd audited
+for r in OpenZeppelin/openzeppelin-contracts Vectorized/solady transmissions11/solmate \
+         Uniswap/v3-core Uniswap/v4-core ProjectOpenSea/seaport \
+         aave-dao/aave-v3-origin morpho-org/morpho-blue; do
+  git clone --depth 1 "https://github.com/$r" "$(basename $r)"
+done
+cd ..
+FP_CORPUS=audited ./bench/run_all.sh not-so-smart-contracts
 ```
 
 ## What was run
@@ -38,7 +43,7 @@ Corpora:
 |---|---|---|
 | `bench/corpus` | 10 contracts, Solidity 0.8, written for this comparison | one clean instance of each vulnerability class |
 | [`crytic/not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts) | 25 files, Solidity 0.4 | written by Slither's own authors, so it cannot be tuned in slithered's favour |
-| [`OpenZeppelin/openzeppelin-contracts`](https://github.com/OpenZeppelin/openzeppelin-contracts) `contracts/` | 264 files | audited production code: a false-positive test, not a bug-finding one |
+| eight audited codebases — OpenZeppelin, Aave v3, Solady, Seaport, Uniswap v3-core and v4-core, Morpho Blue, Solmate | 744 files | audited production code: a false-positive test, not a bug-finding one |
 | `bench/mutations` | 11 patterns, 56 files | one bug per pattern in four positions, plus a known-safe twin |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
@@ -249,21 +254,70 @@ It was used to close gaps, not just to score them. Running it surfaced:
 
 ## 3. False positives on audited code
 
-OpenZeppelin `contracts/`, 264 files, 0.05 s. This is the gate every change has to pass: the
-High count is a **ceiling**, and a change that raises it does not ship until the extra finding
-is shown to be real or the rule is fixed.
+Eight widely reviewed codebases, 744 files. A High finding in any of them is a false positive
+until argued otherwise, so each carries a recorded **ceiling** (`bench/fp_ceilings.json`) and
+`bench/fp_gate.py` fails when a change raises one.
 
-| severity | findings |
-|---|---|
-| High | **12** |
-| Medium | **24** |
-| Low | 386 |
-| Informational | 847 |
-| Optimization | 268 |
-| **total** | **1,537** |
+| codebase | files | findings | High | Medium |
+|---|---|---|---|---|
+| openzeppelin-contracts | 264 | 1,253 | 7 | 18 |
+| aave-v3-origin | 186 | 748 | 16 | 12 |
+| solady | 114 | 1,868 | 0 | 3 |
+| seaport | 48 | 235 | 11 | 2 |
+| v4-core | 46 | 176 | 3 | 3 |
+| morpho-blue | 33 | 109 | 1 | 11 |
+| v3-core | 33 | 140 | 8 | 15 |
+| solmate | 20 | 123 | 4 | 1 |
+| **total** | **744** | **4,652** | **50** | **65** |
 
-The ceiling held through all 24 new detectors, but not on the first try for any of them. Every
-rule below over-fired on audited code first and was tightened against it:
+Widening from OpenZeppelin alone to all eight was itself the test of a change, and it found
+things one codebase could not. Going wide took High from 143 to 50 and Medium from 135 to 65 by
+exposing five defects:
+
+| defect | effect | fix |
+|---|---|---|
+| **Solidity's named-argument call syntax was not parsed.** `TokenData({symbol: s, tokenAddress: a})` desynced the parser, which resumed at contract level mid-function and invented phantom state variables | 68 `uninitialized-state` | parse a brace-delimited named-argument group; the names are keys, so only the values carry flow |
+| **A library call was counted as an external call.** `UtilsLib.min(a, b)` has a receiver and no state variable behind it, so `Call.is_external` could not tell it from a method on a stranger's address | most of 91 `reentrancy-no-eth` | a receiver that is neither a variable nor an expression is a type name; a library runs in this contract's own context and cannot hand over control |
+| **`x >= 0` was called a tautology regardless of signedness.** For an `int256` it is a real check | 43 `tautology` | only report when the value's declared type is known and unsigned |
+| **`encodePacked` was flagged without asking where the bytes went.** Ambiguous packing only matters once they become a hash or a key | 11 `encode-packed-collision` | require the result to reach a `keccak256`/`sha256` in the same function |
+| **Reentrancy was reported per call site.** A function calling out three times and writing the same slots is one problem | 46 of them in one Morpho file | one finding per class per function, the way slither groups them |
+
+Verification and fuzzing harnesses — `certora/`, `crytic/`, `echidna/`, `audits/`, `harness/`,
+`.t.sol`, `.s.sol` — are excluded by default alongside `test/` and `mocks/`. They are real
+Solidity but not deployed code, and an unconstrained symbolic harness reports as uninitialized
+state by construction.
+
+### Attributing a change to itself
+
+`bench/diff_findings.py` runs two binaries over the same tree and diffs the findings, so a change
+meant to close one gap can be shown not to have widened anything else. Build the comparison
+binary in a worktree with only the change reverted:
+
+```sh
+git worktree add --detach /tmp/before HEAD
+# revert just the change in /tmp/before, then
+cd /tmp/before && blood build && cp slithered /tmp/slithered-before
+python3 bench/diff_findings.py /tmp/slithered-before ./slithered audited not-so-smart-contracts
+```
+
+This is how the return-value taint of §1 was checked. It adds **1 finding across 744 files of
+audited code** — none — and **1 on the corpus it was written for**, the `weak-prng` case it
+exists to catch.
+
+Zero change is only meaningful if the corpus exercises the path, so the same harness was run
+against a deliberately over-aggressive variant that returns every flow bit for any sibling call.
+That variant adds **22 findings, 21 of them High**, on the same files. The path is exercised
+heavily; propagating only what the callee's body actually let through is what keeps it clean.
+
+The one finding the precise version did add on audited code was a false positive, and worth the
+detail: `UniswapV3Pool.swap` reported `slot0Start.feeProtocol % 16` as weak randomness, because
+another function writes `uint32(block.timestamp)` into `slot0.observedAt` and taint was keyed on
+the variable rather than the field. Struct fields are separate slots, so a field write is now
+recorded against the field. A mapping is different — any key can be read back through any other —
+so an indexed write still reaches the whole variable. Both directions are pinned by a test.
+
+Before that, the ceiling held through all 24 new detectors, but not on the first try for any of
+them. Every rule below over-fired on audited code first and was tightened against it:
 
 | rule | first attempt | what it needed |
 |---|---|---|

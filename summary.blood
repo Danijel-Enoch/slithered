@@ -97,7 +97,7 @@ priv fn refresh(
     for k in 0..fl.calls.len() {
         let call = fl.calls[k]
         if call.name == "selfdestruct" || call.name == "suicide" { next.destroys = true }
-        if slithered.flow.Call.is_external(call) {
+        if slithered.detect.leaves_contract(u, c, fl, call) {
             next.external_call = true
             if slithered.flow.Call.sends_value(call) { next.sends_value = true }
             if slithered.flow.Call.gas_capped(call) { next.gas_capped = true }

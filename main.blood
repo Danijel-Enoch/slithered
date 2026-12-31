@@ -19,8 +19,11 @@ shared options:
   --json                 machine-readable output
   --contract <name>      only this contract (fuzz, prove)
   --quiet                only print files that have something to report
-  --exclude-path <a,b>   skip paths containing any of these fragments
-                         (default: node_modules, lib/forge-std, /test/, /mocks/)
+  --exclude-path <a,b>   skip paths containing any of these fragments (default:
+                         node_modules, lib/forge-std, /test/, /tests/, /mocks/,
+                         /script/, /scripts/, /certora/, /crytic/, /echidna/,
+                         /audits/, /harness/, /harnesses/, .t.sol, .s.sol).
+                         Pass your own list to override it.
 
 detect options:
   --verify               re-run each finding's function through the symbolic
@@ -85,7 +88,23 @@ priv fn Config.empty() -> Config {
         probes: 512,
         quiet: false,
         verify: false,
-        exclude_paths: ["node_modules", "lib/forge-std", "/test/", "/mocks/"],
+        exclude_paths: [
+            "node_modules",
+            "lib/forge-std",
+            "/test/",
+            "/tests/",
+            "/mocks/",
+            "/script/",
+            "/scripts/",
+            "/certora/",
+            "/crytic/",
+            "/echidna/",
+            "/audits/",
+            "/harness/",
+            "/harnesses/",
+            ".t.sol",
+            ".s.sol",
+        ],
         error: "",
     }
 }

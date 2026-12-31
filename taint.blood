@@ -133,13 +133,19 @@ priv fn walk_stmt(
 pub fn Env.set(mut e: Env, key: str, bits: u32) {
     let before = e.vars.lookup(key.clone()) ?? NONE
     e.vars.insert(key.clone(), before | bits)
-    // A write through an index or a field also marks the whole variable.
+    // An indexed write reaches the whole variable, because any element of a mapping can be
+    // read back through any key. A field write does not: `slot0.observationIndex` and
+    // `slot0.feeProtocol` are separate slots.
+    if !indexed(key) { return }
     let root = root_of(key)
     if root != key && root != "" {
         let root_before = e.vars.lookup(root.clone()) ?? NONE
         e.vars.insert(root, root_before | bits)
     }
 }
+
+/// True when the path goes through a mapping or array index.
+priv fn indexed(key: str) -> bool { key.contains("[") }
 
 priv fn root_of(s: str) -> str {
     let dot = s.find(".") ?? s.len()
@@ -201,6 +207,16 @@ priv fn taint_at(e: Env, u: slithered.ast.Unit, id: u64, depth: u64) -> u32 {
             if field == "balance" { return BALANCE | taint_at(e, u, base, depth + 1) }
             let whole = slithered.ast.Unit.text_of(u, id)
             if e.vars.lookup(whole.clone()) is .Some(bits) { return bits }
+            // A field of a state variable carries what was written to that field, not what
+            // was written to its siblings.
+            if e.storage.lookup(whole.clone()) is .Some(bits) { return STORAGE | bits }
+            if !indexed(whole) {
+                let root = root_of(whole)
+                if root != "" && Env.names(e, e.state, root) {
+                    let extra = if Env.names(e, e.unprotected, root) { UNPROTECTED } else { NONE }
+                    return STORAGE | extra
+                }
+            }
             taint_at(e, u, base, depth + 1)
         },
         .Index { base, key } => {
@@ -307,11 +323,15 @@ priv fn collect_writes(
     for i in 0..body.len() {
         match u.stmts[body[i]] {
             .Assign { target, op, value, line } => {
-                let root = root_of(slithered.ast.Unit.text_of(u, target))
+                let path = slithered.ast.Unit.text_of(u, target)
+                let root = root_of(path)
                 if root == "" || !Env.names(e, e.state, root) { continue }
                 let bits = Env.taint(e, u, value) & mask
-                let before = acc.lookup(root.clone()) ?? NONE
-                acc.insert(root, before | bits)
+                // A plain field write is recorded against the field; anything indexed, or the
+                // whole variable, is recorded against the variable.
+                let key = if indexed(path) || path == root { root } else { path }
+                let before = acc.lookup(key.clone()) ?? NONE
+                acc.insert(key, before | bits)
             },
             .If { cond, then_body, else_body, line } => {
                 collect_writes(u, c, then_body, e, mut acc, depth + 1, mask)

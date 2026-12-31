@@ -504,6 +504,26 @@ priv fn parse_primary(mut p: Parser) -> u64 {
         let _ = eat(mut p, "]")
         return add_expr(mut p, .Group { items })
     }
+    // A named-argument group: `f({a: 1, b: 2})` and struct literals written the same way. The
+    // names are keys, so only the values carry flow.
+    if is_at(p, "{") {
+        bump(mut p)
+        let items: Vec<u64> = []
+        loop () {
+            if done(p) || is_at(p, "}") { break }
+            if kind_at(p) is .Ident && is_ahead(p, 1, ":") {
+                bump(mut p)
+                bump(mut p)
+                items.push(parse_expr(mut p))
+                let _ = eat(mut p, ",")
+                continue()
+            }
+            bump(mut p)
+            continue()
+        }
+        let _ = eat(mut p, "}")
+        return add_expr(mut p, .Group { items })
+    }
     if kind_at(p) is .Ident {
         let name = take(mut p)
         return add_expr(mut p, .Name { name })

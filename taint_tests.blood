@@ -214,3 +214,62 @@ contract C {
     }
     assert checked == 2
 }
+
+test "a struct field does not taint its siblings" {
+    // Uniswap v3 writes a block timestamp into one field of a packed slot and reads an
+    // unrelated field of the same struct. Treating the variable as one unit made the second
+    // read look like block data.
+    let u = slithered.parse.file("t.sol", """
+pragma solidity 0.8.20;
+contract C {
+    struct Slot { uint32 observedAt; uint8 feeTier; }
+    Slot public slot;
+    function observe() external { slot.observedAt = uint32(block.timestamp); }
+    function tier() external view returns (uint8) { return slot.feeTier; }
+    function stamp() external view returns (uint32) { return slot.observedAt; }
+}
+""")
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let flows = storage_flows(u, c)
+    let checked: u64 = 0
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        let e = Env.of(u, c, f, [], flows, no_returns())
+        let bits = taint_of_last(u, e, f.name)
+        checked += match f.name {
+            // The field that was written carries the block data.
+            "stamp" => {
+                assert has(bits, BLOCK)
+                1
+            },
+            // Its sibling does not.
+            "tier" => {
+                assert !has(bits, BLOCK)
+                assert has(bits, STORAGE)
+                1
+            },
+            _ => 0,
+        }
+    }
+    assert checked == 2
+}
+
+test "a mapping element still carries what any write put there" {
+    // Unlike a struct field, any key of a mapping can be read back, so a write through one
+    // key does reach a read through another.
+    let u = slithered.parse.file("t.sol", """
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) public seen;
+    function record(address who) external { seen[who] = block.timestamp; }
+    function read(address who) external view returns (uint256) { return seen[who]; }
+}
+""")
+    let c = slithered.ast.Unit.flattened(u, u.contracts[0])
+    let flows = storage_flows(u, c)
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name != "read" { continue }
+        let e = Env.of(u, c, c.funcs[i], [], flows, no_returns())
+        assert has(taint_of_last(u, e, "read"), BLOCK)
+    }
+}

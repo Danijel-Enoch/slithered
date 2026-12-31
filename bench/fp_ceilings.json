@@ -1,0 +1,42 @@
+{
+  "aave-v3-origin": {
+    "files": 186,
+    "high": 16,
+    "medium": 12
+  },
+  "morpho-blue": {
+    "files": 33,
+    "high": 1,
+    "medium": 11
+  },
+  "openzeppelin-contracts": {
+    "files": 264,
+    "high": 7,
+    "medium": 18
+  },
+  "seaport": {
+    "files": 48,
+    "high": 11,
+    "medium": 2
+  },
+  "solady": {
+    "files": 114,
+    "high": 0,
+    "medium": 3
+  },
+  "solmate": {
+    "files": 20,
+    "high": 4,
+    "medium": 1
+  },
+  "v3-core": {
+    "files": 33,
+    "high": 8,
+    "medium": 15
+  },
+  "v4-core": {
+    "files": 46,
+    "high": 3,
+    "medium": 3
+  }
+}
