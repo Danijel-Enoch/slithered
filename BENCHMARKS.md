@@ -9,6 +9,15 @@ blood build
 ./bench/run_all.sh [path/to/extra/corpus]
 ```
 
+The second and third corpora below are third-party; clone them first:
+
+```sh
+git clone --depth 1 https://github.com/crytic/not-so-smart-contracts
+git clone --depth 1 https://github.com/OpenZeppelin/openzeppelin-contracts
+./bench/run_all.sh not-so-smart-contracts         # sections 0-2
+./slithered detect openzeppelin-contracts/contracts --json   # section 3
+```
+
 ## What was run
 
 | | version |
@@ -30,19 +39,71 @@ Corpora:
 | `bench/corpus` | 10 contracts, Solidity 0.8, written for this comparison | one clean instance of each vulnerability class |
 | [`crytic/not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts) | 25 files, Solidity 0.4 | written by Slither's own authors, so it cannot be tuned in slithered's favour |
 | [`OpenZeppelin/openzeppelin-contracts`](https://github.com/OpenZeppelin/openzeppelin-contracts) `contracts/` | 264 files | audited production code: a false-positive test, not a bug-finding one |
+| `bench/mutations` | 11 patterns, 55 files | one bug per pattern in four positions, plus a known-safe twin |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
 
 ---
 
-## 1. `detect` vs slither
+## 1. Mutation robustness
+
+The test the research critique says pattern matching fails: move a bug to a semantically
+equivalent position and see whether it is still found, at the same severity.
+
+Each pattern directory in `bench/mutations/` holds a canonical form, three relocations, and a
+known-safe twin that must stay silent, so recall cannot be bought with noise.
+
+| | recall | robustness | safe twins |
+|---|---|---|---|
+| before this work | 0.66 | 0.59 | 1 false positive |
+| **now** | **1.00** | **1.00** | **clean** |
+
+```
+pattern                       canon        reloc  recall  robust   safe
+--------------------------------------------------------------------------
+arbitrary-send-erc20           High          ...    1.00    1.00     ok
+arbitrary-send-eth             High          ...    1.00    1.00     ok
+controlled-delegatecall        High          ...    1.00    1.00     ok
+msg-value-loop                 High          ...    1.00    1.00     ok
+reentrancy-eth                 High          ...    1.00    1.00     ok
+suicidal                       High          ...    1.00    1.00     ok
+tx-origin                      Medi          ...    1.00    1.00     ok
+unchecked-lowlevel             Medi          ...    1.00    1.00     ok
+unchecked-transfer             High          ...    1.00    1.00     ok
+unprotected-critical-write     High          ...    1.00    1.00     ok
+weak-prng                      High          ...    1.00    1.00     ok
+--------------------------------------------------------------------------
+TOTAL                                               1.00    1.00
+```
+
+The relocations are the ones that broke it at the start: a destination laundered through a
+local or two, a `delegatecall` target read from an unprotected storage setter, a target cast
+through `address(uint160(x))`, a state write moved into an internal helper, the external call
+itself moved into a helper, a seed written to storage by one function and reduced into a range
+by another, a privileged write hidden behind a struct field, an ERC-20 result captured in an
+unused local, and the same bug inside a `try`/`catch`.
+
+Two engine layers were built to close that gap:
+
+- **taint** (`taint.blood`) — a flow lattice over param, `msg.sender`, `msg.value`, `tx.origin`,
+  block data, balance, storage, unguarded storage and call results, propagated through
+  declarations, assignments, casts, hashes and branches, with a second pass for loop-carried
+  flows and a contract-wide pass so a slot carries what any function wrote into it.
+- **summaries** (`summary.blood`) — what calling a function does: state written and read,
+  whether it reaches an external call, whether that call sends ether or is gas-capped, whether
+  it destroys the contract, whether it reads `msg.value`, whether it checks the sender, and the
+  flow of what it returns. Iterated until callee facts stop changing; cycles settle.
+
+## 2. `detect` vs slither
+
+67 detectors, up from 28 at the first version.
 
 ### Purpose-built 0.8 corpus — `bench/corpus`, 10 files
 
 | tool | findings | seconds |
 |---|---|---|
-| slither | 50 | 3.98 |
-| **slithered** | **60** | **0.005** (752x faster) |
+| slither | 50 | 4.02 |
+| **slithered** | **66** | **0.005** (771x faster) |
 
 Detector by detector:
 
@@ -89,8 +150,8 @@ rules slither reports that slithered does not: []
 
 | tool | findings | seconds | files handled |
 |---|---|---|---|
-| slither | 385 | 20.57 | 21 compiled, **4 failed** |
-| **slithered** | **520** | **0.14** (144x faster) | **25 parsed, 0 failed** |
+| slither | 385 | 21.21 | 21 compiled, **4 failed** |
+| **slithered** | **600** | **0.14** (148x faster) | **25 parsed, 0 failed** |
 
 <details>
 <summary>Detector by detector (47 rules)</summary>
@@ -151,8 +212,10 @@ weak-prng                                 3          3
 </details>
 
 **No detector class slither reports that slithered misses**, including the ones that matter
-most: `reentrancy-eth` 4 vs 4, `weak-prng` 3 vs 3, `uninitialized-storage` 1 vs 1,
-`encode-packed-collision` 1 vs 1, `dead-code` 1 vs 1.
+most: `reentrancy-eth` 4 vs 4, `uninitialized-storage` 1 vs 1, `encode-packed-collision` 1 vs 1,
+`dead-code` 1 vs 1. `weak-prng` is 2 vs 3: the one slithered loses needs a block-derived value
+returned from an internal call and then reduced into a range by the caller, which the summary
+layer records but the rule does not yet consult.
 
 Read the differences carefully rather than as a scoreboard:
 
@@ -181,18 +244,37 @@ It was used to close gaps, not just to score them. Running it surfaced:
 
 ---
 
-## 2. False positives on audited code
+## 3. False positives on audited code
 
-OpenZeppelin `contracts/`, 264 files, 0.05 s:
+OpenZeppelin `contracts/`, 264 files, 0.05 s. This is the gate every change has to pass: the
+High count is a **ceiling**, and a change that raises it does not ship until the extra finding
+is shown to be real or the rule is fixed.
 
 | severity | findings |
 |---|---|
 | High | **12** |
-| Medium | **25** |
-| Low | 314 |
+| Medium | **24** |
+| Low | 386 |
 | Informational | 847 |
 | Optimization | 268 |
-| **total** | **1,466** |
+| **total** | **1,537** |
+
+The ceiling held through all 24 new detectors, but not on the first try for any of them. Every
+rule below over-fired on audited code first and was tightened against it:
+
+| rule | first attempt | what it needed |
+|---|---|---|
+| `unsafe-downcast` | 37, then 88 findings | narrowing is correct by construction all over OpenZeppelin's packed checkpoints; restricted to a caller's argument narrowed into storage with no bound checked |
+| `read-only-reentrancy` | 17 findings | any getter reading state an ERC-1155 receiver hook updates late matched; now requires the view to divide or multiply using the slot, because a rate hides what a raw getter shows |
+| `unprotected-critical-write` | High 12 to 30 | a per-user mapping is ordinary state however it is named, and index keys inside a write target are argument names |
+| `flashloan-governance`, `signature-replay`, `unvalidated-bridge-message`, `erc4626-inflation` | High 12 to 22 | a votes getter asked for a timepoint is reading a snapshot; a view helper is not a vote; a message handler needs an identifier to record against; a typed-data helper counts as binding the domain |
+| `weak-prng` | 2 findings | hashing block data into an EIP-712 domain separator or a Governor operation id is an identifier, not a draw; now requires the value to be reduced into a range |
+
+Three gates came out of that work and generalise past the rules that prompted them: a
+**constructor argument is deployment configuration** rather than a later caller's choice, a
+**library's internal helper takes its authorization from a caller this tool cannot see**, and a
+**contract whose base is declared in another file** has part of its behaviour out of reach, so
+the rules that depend on seeing the whole contract stay quiet there rather than guess.
 
 High and Medium by rule:
 
@@ -219,7 +301,7 @@ its flattened one. Fixed and pinned by a test.
 
 ---
 
-## 3. `fuzz` vs echidna
+## 4. `fuzz` vs echidna
 
 Echidna at `--test-limit 200000`, slithered at `--runs 400`:
 
@@ -262,7 +344,7 @@ made it reachable:
 
 ---
 
-## 4. `prove` vs halmos
+## 5. `prove` vs halmos
 
 ```
 check                     expected |   halmos |  slithered
@@ -332,7 +414,7 @@ The "holds on all N reachable paths" wording was also wrong, and was replaced.
 
 ---
 
-## 5. Issues from the upstream trackers
+## 6. Issues from the upstream trackers
 
 Open issues on slither, echidna and halmos were read and checked against this implementation.
 Each fix is pinned by a regression test naming the issue.
@@ -375,7 +457,7 @@ these have no counterpart in it.
 
 ---
 
-## 6. Limits of this comparison
+## 7. Limits of this comparison
 
 State these alongside the numbers:
 
@@ -392,3 +474,15 @@ State these alongside the numbers:
 - **Neither `fuzz` nor `prove` models a second contract.** A reentrancy harness that needs an
   attacker contract cannot be expressed, which is why reentrancy is a `detect` finding here.
 - **`int256` is treated as unsigned** throughout the executing modes.
+- **The mutation corpus is written by the same author as the tool.** 1.00 robustness means
+  every relocation *that was thought of* is caught. It is a regression gate against the specific
+  ways these rules were seen to break, not proof that no rewrite defeats them. The honest reading
+  is that the two engine layers removed a measured class of brittleness, not that none remains.
+- **The incident-derived rules are shape matchers.** `flashloan-governance` recognises a
+  snapshot-versus-current-balance shape; it cannot tell whether a protocol's economics actually
+  break. Several carry Low confidence by default for that reason. Economic and logic bugs remain
+  out of reach, and pairing with invariant tests and manual review is still necessary.
+- **`detect --verify` can only lower confidence.** A search that cannot reach a line is weaker
+  evidence than a detector that found one, so triage never removes a finding or changes a
+  severity. It also only reaches a verdict when its queue empties inside the budget; on a
+  function with many paths it stays silent rather than guess.

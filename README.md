@@ -18,7 +18,7 @@ program.
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test      # 57 tests
+blood test      # 93 tests
 blood lint      # 0 findings
 blood build     # -> ./slithered
 ```
@@ -56,21 +56,26 @@ Options: `--json`, `--min <severity>`, `--exclude <rules>`, `--fail-on <severity
 
 ### Rules
 
-50 detectors. The names match Slither's wherever the rule means the same thing, so output is
+67 detectors. The names match Slither's wherever the rule means the same thing, so output is
 comparable.
 
-**High** — `reentrancy-eth`, `suicidal`, `arbitrary-send-eth`, `arbitrary-send-erc20`,
-`controlled-delegatecall`, `unchecked-transfer`, `uninitialized-state`, `uninitialized-storage`,
-`controlled-array-length`, `encode-packed-collision`, `weak-prng`, `msg-value-loop`,
-`shadowing-state`, `unprotected-critical-write`
+**High** — `reentrancy-eth`, `read-only-reentrancy`, `reentrancy-cross-function`, `suicidal`,
+`arbitrary-send-eth`, `arbitrary-send-erc20`, `controlled-delegatecall`, `unchecked-transfer`,
+`uninitialized-state`, `uninitialized-storage`, `controlled-array-length`,
+`encode-packed-collision`, `weak-prng`, `msg-value-loop`, `shadowing-state`,
+`unprotected-critical-write`, `unprotected-initializer`, `unchecked-oracle-staleness`,
+`spot-price-oracle`, `missing-slippage-guard`, `fee-on-transfer-accounting`,
+`ecrecover-zero-address`, `erc4626-inflation`, `signature-replay`, `duplicate-signers`,
+`unvalidated-bridge-message`, `flashloan-governance`
 
 **Medium** — `reentrancy-no-eth`, `unchecked-lowlevel`, `unchecked-send`,
 `divide-before-multiply`, `incorrect-equality`, `tx-origin`, `locked-ether`, `tautology`,
-`constant-function-asm`, `msg-value-in-nonpayable`, `balance-reliance`
+`constant-function-asm`, `msg-value-in-nonpayable`, `balance-reliance`, `unsafe-downcast`,
+`unbounded-array-growth`
 
 **Low** — `reentrancy-benign`, `reentrancy-events`, `missing-zero-check`, `timestamp`,
 `calls-loop`, `shadowing-local`, `shadowing-builtin`, `events-access`, `events-maths`,
-`incorrect-modifier`, `unchecked-arithmetic`
+`incorrect-modifier`, `unchecked-arithmetic`, `two-step-ownership`, `transfer-gas-stipend`
 
 **Informational / optimization** — `reentrancy-unlimited-gas`, `costly-loop`, `boolean-equal`,
 `low-level-calls`, `assembly`, `deprecated-standards`, `dead-code`, `unused-state`,
@@ -164,11 +169,12 @@ Reproduce with `./bench/run_all.sh`.
 
 | benchmark | their tool | slithered |
 |---|---|---|
-| **detect** vs slither — 10 contracts, Solidity 0.8 | 50 findings, 4.0 s | 60 findings, 0.005 s |
-| **detect** vs slither — [`not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts), 25 files, Solidity 0.4 | 385 findings, 20.6 s, 4 files failed to compile | 520 findings, 0.14 s, 0 failed |
-| **fuzz** vs echidna — 4 property contracts | 4/4 correct, 19.1 s | 4/4 correct, 0.08 s |
-| **prove** vs halmos — 11 symbolic checks | 10/11 correct, 2.4 s | 11/11 correct, 0.01 s |
-| false positives on OpenZeppelin, 264 audited files | — | 12 High, 25 Medium |
+| **mutation robustness** — same bug in four positions | — | **1.00** (was 0.59) |
+| **detect** vs slither — 10 contracts, Solidity 0.8 | 50 findings, 4.0 s | 66 findings, 0.005 s |
+| **detect** vs slither — [`not-so-smart-contracts`](https://github.com/crytic/not-so-smart-contracts), 25 files, Solidity 0.4 | 385 findings, 21.2 s, 4 files failed to compile | 600 findings, 0.14 s, 0 failed |
+| **fuzz** vs echidna — 4 property contracts | 3/4 correct, 17.8 s | 4/4 correct, 0.08 s |
+| **prove** vs halmos — 11 symbolic checks | 10/11 correct, 2.6 s | 11/11 correct, 0.01 s |
+| false positives on OpenZeppelin, 264 audited files | — | 12 High, 24 Medium |
 
 On both detect corpora there is **no detector class slither reports that slithered misses**.
 
