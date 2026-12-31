@@ -328,6 +328,15 @@ priv fn writes_in_assembly(flows: Vec<slithered.flow.Flow>) -> bool {
     false
 }
 
+/// True when the contract inherits from something this file does not declare, so part of its
+/// behaviour is out of reach.
+pub fn has_unresolved_base(u: slithered.ast.Unit, c: slithered.ast.Contract) -> bool {
+    for i in 0..c.bases.len() {
+        if slithered.ast.Unit.contract(u, c.bases[i]) is .None { return true }
+    }
+    false
+}
+
 /// A contract with an unimplemented function cannot be deployed on its own.
 pub fn is_abstract(c: slithered.ast.Contract) -> bool {
     if c.kind == "interface" || c.kind == "abstract" { return true }
@@ -507,6 +516,11 @@ priv fn func(
     check_transfer_accounting(u, c, f, fl, ctx, mut out)
     check_ecrecover(u, f, fl, ctx, mut out)
     check_initializer(u, c, f, fl, ctx, guarded, exposed, mut out)
+    check_share_rounding(u, c, f, fl, env, ctx, exposed, mut out)
+    check_signature_binding(u, c, f, fl, ctx, exposed, mut out)
+    check_signer_loop(u, f, fl, ctx, mut out)
+    check_message_replay(u, c, f, fl, ctx, exposed, mut out)
+    check_snapshot_voting(u, c, f, fl, ctx, mut out)
     check_block_duration(u, c, f, fl, ctx, mut out)
     check_storage_pointer(u, f, ctx, mut out)
     check_encode_packed(u, c, f, fl, ctx, mut out)
@@ -1045,6 +1059,235 @@ priv fn check_dead_code(
                 "`${own.name}.${f.name}` is shadowed by `$shadow.${f.name}`, so deployments of `$shadow` never run this body.")
         }
     }
+}
+
+/// A share price computed straight from balances has no floor: the first depositor can donate
+/// to move it, and a later deposit that rounds to zero shares mints nothing while taking the
+/// assets. Hundred Finance 2023 and the ERC-4626 inflation class.
+priv fn check_share_rounding(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    env: slithered.taint.Env,
+    ctx: Ctx,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed { return }
+    let lower = std.text.ascii_lower_str(f.name)
+    let mints = lower.contains("deposit") || lower.contains("mint") || lower.contains("convertto")
+        || lower.contains("preview")
+    if !mints { return }
+    for i in 0..fl.expr_ids.len() {
+        let id = fl.expr_ids[i]
+        if !(u.exprs[id] is .Binary { .. }) { continue }
+        let text = slithered.ast.Unit.text_of(u, id)
+        // `assets * totalSupply / totalAssets` and its spellings.
+        let supply_like = text.contains("totalSupply") || text.contains("totalShares")
+        let assets_like = text.contains("totalAssets") || text.contains("balanceOf")
+            || text.contains("totalDeposits")
+        if !supply_like || !assets_like { continue }
+        // A virtual offset or a dead-share floor is the fix; so is a minimum-shares check.
+        if has_inflation_guard(u, fl) { return }
+        emit(mut out, ctx, "erc4626-inflation", "Share price computed with no floor",
+            .High, .Low, fl.expr_lines[i],
+            "`$text` prices shares straight off the balances, so the first depositor can donate assets to push the price up and make a later deposit round down to zero shares. Add a virtual offset or mint dead shares at first deposit.")
+        return
+    }
+}
+
+priv fn has_inflation_guard(u: slithered.ast.Unit, fl: slithered.flow.Flow) -> bool {
+    // `require(minted > 0)` under any name: a local compared against zero is the floor.
+    for i in 0..fl.checks.len() {
+        if u.exprs[fl.checks[i]] is .Binary { op, lhs, rhs } {
+            if !(op is .Gt | .Ne) { continue }
+            if slithered.ast.Unit.text_of(u, rhs) != "0" { continue }
+            let left = slithered.ast.Unit.text_of(u, lhs)
+            for k in 0..fl.locals.len() {
+                let name: str = fl.locals[k]
+                if name != "" && name == left { return true }
+            }
+        }
+    }
+    for i in 0..fl.expr_ids.len() {
+        let text = slithered.ast.Unit.text_of(u, fl.expr_ids[i])
+        // The OpenZeppelin virtual-offset form adds 1 (or 10**offset) to both sides.
+        if text.contains("decimalsOffset") || text.contains("_decimalsOffset") { return true }
+        if text.contains("+ 1") && (text.contains("totalSupply") || text.contains("totalAssets")) {
+            return true
+        }
+    }
+    false
+}
+
+/// A signed message that does not bind a nonce, a deadline and the chain is replayable: on the
+/// same chain, after expiry, or on another chain entirely.
+priv fn check_signature_binding(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed { return }
+    // The digest is often built by an inherited helper such as `_hashTypedDataV4`. When a base
+    // is declared in another file this tool cannot see that, and guessing produces noise.
+    if has_unresolved_base(u, c) { return }
+    let recovers = false
+    for k in 0..fl.calls.len() {
+        let name: str = fl.calls[k].name
+        if name == "ecrecover" || name == "recover" || name == "tryRecover" { recovers = true }
+    }
+    if !recovers { return }
+    let text = all_text(u, fl)
+    let has_nonce = text.contains("nonce") || text.contains("Nonce") || text.contains("used")
+        || text.contains("consumed")
+    let has_deadline = text.contains("deadline") || text.contains("expiry")
+        || text.contains("validUntil") || text.contains("block.timestamp")
+    let has_domain = text.contains("chainid") || text.contains("DOMAIN_SEPARATOR")
+        || text.contains("_domainSeparator") || text.contains("_hashTypedData")
+        || text.contains("toTypedDataHash") || text.contains("eip712")
+        || text.contains("EIP712") || text.contains("Domain")
+    let missing: Vec<str> = []
+    if !has_nonce { missing.push("a nonce") }
+    if !has_deadline { missing.push("a deadline") }
+    if !has_domain { missing.push("the chain id or a domain separator") }
+    if missing.len() == 0 { return }
+    let what = std.text.join(missing, ", ")
+    emit(mut out, ctx, "signature-replay", "Signed message is not fully bound",
+        .High, .Low, f.line,
+        "`${f.name}` verifies a signature without binding $what, so the same signature can be presented again.")
+}
+
+/// Counting signatures without ordering the signers lets one signer be counted several times.
+/// The Ronin threshold class.
+priv fn check_signer_loop(
+    u: slithered.ast.Unit,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    if fl.loop_lines.len() == 0 { return }
+    let recovers_in_loop = false
+    let line: u64 = f.line
+    for k in 0..fl.calls.len() {
+        let call = fl.calls[k]
+        if !call.in_loop { continue }
+        if call.name == "ecrecover" || call.name == "recover" || call.name == "tryRecover" {
+            recovers_in_loop = true
+            line = call.line
+        }
+    }
+    if !recovers_in_loop { return }
+    // Strict ordering is the standard defence against the same signer twice.
+    let text = all_text(u, fl)
+    if text.contains("last") || text.contains("previous") || text.contains("seen") { return }
+    let ordered = false
+    for i in 0..fl.expr_ids.len() {
+        if u.exprs[fl.expr_ids[i]] is .Binary { op, lhs, rhs } {
+            if !(op is .Gt | .Lt | .Ge | .Le) { continue }
+            let whole = std.text.ascii_lower_str(slithered.ast.Unit.text_of(u, fl.expr_ids[i]))
+            if whole.contains("signer") || whole.contains("recovered") || whole.contains("addr") {
+                ordered = true
+            }
+        }
+    }
+    if ordered { return }
+    emit(mut out, ctx, "duplicate-signers", "Signatures counted without ordering the signers",
+        .High, .Low, line,
+        "`${f.name}` recovers a signer per iteration without requiring each to be strictly greater than the last, so one signer's signature repeated can meet the threshold on its own.")
+}
+
+/// An inbound cross-chain message that is never marked consumed can be replayed. Nomad 2022.
+priv fn check_message_replay(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    exposed: bool,
+    mut out: Vec<Finding>,
+) {
+    if !exposed { return }
+    let lower = std.text.ascii_lower_str(f.name)
+    if is_abstract(c) || has_unresolved_base(u, c) { return }
+    let inbound = lower.contains("receivemessage") || lower.contains("processmessage")
+        || lower.contains("executemessage") || lower.contains("handlemessage")
+        || lower.contains("relaymessage") || lower.contains("deliver")
+    if !inbound { return }
+    // A handler that takes no message identifier has nothing to record against.
+    let has_id = false
+    for p in 0..f.params.len() {
+        let ty: str = f.params[p].ty
+        if ty.starts_with("bytes32") || ty.starts_with("uint256") { has_id = true }
+    }
+    if !has_id { return }
+    // Marking the message consumed means writing a flag keyed by its id.
+    let marks = false
+    for w in 0..fl.writes.len() {
+        let write = fl.writes[w]
+        if !is_state(c, write.name) { continue }
+        let target = std.text.ascii_lower_str(write.target)
+        if target.contains("[") && (target.contains("process") || target.contains("used")
+            || target.contains("consumed") || target.contains("executed")
+            || target.contains("seen") || target.contains("nonce")) {
+            marks = true
+        }
+    }
+    if marks { return }
+    emit(mut out, ctx, "unvalidated-bridge-message", "Inbound message is never marked consumed",
+        .High, .Low, f.line,
+        "`${f.name}` acts on a cross-chain message without recording that it already did, so the same message can be delivered twice.")
+}
+
+/// Voting power read at the current block can be flash-loaned. Beanstalk 2022.
+priv fn check_snapshot_voting(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    f: slithered.ast.Func,
+    fl: slithered.flow.Flow,
+    ctx: Ctx,
+    mut out: Vec<Finding>,
+) {
+    if f.mutability is .View | .Pure { return }
+    let lower = std.text.ascii_lower_str(f.name)
+    if !lower.contains("castvote") && !lower.contains("propose") { return }
+    // Asking a votes getter for a specific timepoint is reading a snapshot.
+    for k in 0..fl.calls.len() {
+        let name: str = fl.calls[k].name
+        if name.contains("Votes") && fl.calls[k].args.len() >= 2 { return }
+    }
+    let text = all_text(u, fl)
+    // A snapshot reads power as of a past block or a recorded checkpoint.
+    if text.contains("getPastVotes") || text.contains("getPriorVotes")
+        || text.contains("snapshot") || text.contains("checkpoint")
+        || text.contains("Snapshot") { return }
+    if !text.contains("balanceOf") && !text.contains("getVotes") { return }
+    emit(mut out, ctx, "flashloan-governance", "Voting power read at the current block",
+        .High, .Low, f.line,
+        "`${f.name}` reads voting power as it stands now, so a flash loan held for one transaction counts as a position; read it from a snapshot at the proposal's block instead.")
+}
+
+/// Every expression the function mentions, as one string, for coarse shape questions.
+priv fn all_text(u: slithered.ast.Unit, fl: slithered.flow.Flow) -> str {
+    let s = ""
+    for i in 0..fl.expr_ids.len() {
+        s.push(slithered.ast.Unit.text_of(u, fl.expr_ids[i]))
+        s.push(" ")
+    }
+    for i in 0..fl.locals.len() {
+        s.push(fl.locals[i])
+        s.push(" ")
+    }
+    for i in 0..fl.calls.len() {
+        s.push(fl.calls[i].name)
+        s.push(" ")
+    }
+    s
 }
 
 /// A `view` function that reads state a mutating path updates only after an external call

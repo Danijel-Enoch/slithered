@@ -600,3 +600,166 @@ contract C {
 """)
     assert !has_rule(also_good, "unprotected-initializer")
 }
+
+// --- Group C: vault, signature and bridge classes drawn from named incidents. ---
+
+test "a share price with no floor is reported (ERC-4626 inflation class)" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract Vault {
+    uint256 public totalSupply;
+    uint256 public totalAssets;
+    mapping(address => uint256) public shares;
+    function deposit(uint256 assets) external returns (uint256) {
+        uint256 minted = (assets * totalSupply) / totalAssets;
+        shares[msg.sender] += minted;
+        totalSupply += minted;
+        totalAssets += assets;
+        return minted;
+    }
+}
+""")
+    assert has_rule(bad, "erc4626-inflation")
+    // A minimum-shares check is one accepted fix.
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract Vault {
+    uint256 public totalSupply;
+    uint256 public totalAssets;
+    mapping(address => uint256) public shares;
+    function deposit(uint256 assets) external returns (uint256) {
+        uint256 minted = (assets * totalSupply) / totalAssets;
+        require(minted > 0, "zero shares");
+        shares[msg.sender] += minted;
+        totalSupply += minted;
+        totalAssets += assets;
+        return minted;
+    }
+}
+""")
+    assert !has_rule(good, "erc4626-inflation")
+}
+
+test "a signature that binds no nonce or chain is reported" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) public bal;
+    function claim(address who, uint256 amount, uint8 v, bytes32 r, bytes32 s) external {
+        bytes32 h = keccak256(abi.encodePacked(who, amount));
+        address signer = ecrecover(h, v, r, s);
+        require(signer != address(0), "sig");
+        bal[who] += amount;
+    }
+}
+""")
+    assert has_rule(bad, "signature-replay")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract C {
+    mapping(address => uint256) public bal;
+    mapping(address => uint256) public nonces;
+    function claim(address who, uint256 amount, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+        require(block.timestamp <= deadline, "expired");
+        bytes32 h = keccak256(abi.encodePacked(block.chainid, who, amount, nonces[who], deadline));
+        address signer = ecrecover(h, v, r, s);
+        require(signer != address(0), "sig");
+        nonces[who] += 1;
+        bal[who] += amount;
+    }
+}
+""")
+    assert !has_rule(good, "signature-replay")
+}
+
+test "signatures counted without ordering the signers are reported (Ronin class)" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract Bridge {
+    mapping(address => bool) public isSigner;
+    uint256 public threshold;
+    function withdrawWith(bytes32 h, uint8[] calldata v, bytes32[] calldata r, bytes32[] calldata s) external {
+        uint256 count = 0;
+        for (uint256 i = 0; i < v.length; i++) {
+            address signer = ecrecover(h, v[i], r[i], s[i]);
+            if (isSigner[signer]) { count += 1; }
+        }
+        require(count >= threshold, "threshold");
+    }
+}
+""")
+    assert has_rule(bad, "duplicate-signers")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract Bridge {
+    mapping(address => bool) public isSigner;
+    uint256 public threshold;
+    function withdrawWith(bytes32 h, uint8[] calldata v, bytes32[] calldata r, bytes32[] calldata s) external {
+        uint256 count = 0;
+        address lastSigner = address(0);
+        for (uint256 i = 0; i < v.length; i++) {
+            address signer = ecrecover(h, v[i], r[i], s[i]);
+            require(signer > lastSigner, "order");
+            lastSigner = signer;
+            if (isSigner[signer]) { count += 1; }
+        }
+        require(count >= threshold, "threshold");
+    }
+}
+""")
+    assert !has_rule(good, "duplicate-signers")
+}
+
+test "an inbound message never marked consumed is reported (Nomad class)" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+contract Bridge {
+    mapping(address => uint256) public credit;
+    function processMessage(bytes32 id, address to, uint256 amount) external {
+        credit[to] += amount;
+    }
+}
+""")
+    assert has_rule(bad, "unvalidated-bridge-message")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+contract Bridge {
+    mapping(bytes32 => bool) public processed;
+    mapping(address => uint256) public credit;
+    function processMessage(bytes32 id, address to, uint256 amount) external {
+        require(!processed[id], "replayed");
+        processed[id] = true;
+        credit[to] += amount;
+    }
+}
+""")
+    assert !has_rule(good, "unvalidated-bridge-message")
+}
+
+test "voting power read at the current block is reported (Beanstalk class)" {
+    let bad = rules_of("""
+pragma solidity 0.8.20;
+interface IToken { function balanceOf(address who) external view returns (uint256); }
+contract Gov {
+    IToken public token;
+    mapping(uint256 => uint256) public tally;
+    function castVote(uint256 id) external {
+        tally[id] += token.balanceOf(msg.sender);
+    }
+}
+""")
+    assert has_rule(bad, "flashloan-governance")
+    let good = rules_of("""
+pragma solidity 0.8.20;
+interface IToken { function getPastVotes(address who, uint256 blockNumber) external view returns (uint256); }
+contract Gov {
+    IToken public token;
+    mapping(uint256 => uint256) public tally;
+    mapping(uint256 => uint256) public startBlock;
+    function castVote(uint256 id) external {
+        tally[id] += token.getPastVotes(msg.sender, startBlock[id]);
+    }
+}
+""")
+    assert !has_rule(good, "flashloan-governance")
+}

@@ -412,12 +412,17 @@ pub fn detector_list() -> str {
     s
 }
 
-const DETECTORS: [str; 59] = [
+const DETECTORS: [str; 64] = [
     "reentrancy-eth              High           state written after a value-sending external call",
     "reentrancy-no-eth           Medium         state written after an external call",
     "read-only-reentrancy        High           a view function can be read mid-update",
     "reentrancy-cross-function   High           another function spends the slot this one updates late",
     "unprotected-initializer     High           anyone can run the initializer",
+    "erc4626-inflation           High           share price computed with no floor",
+    "signature-replay            High           signed message binds no nonce, deadline or chain",
+    "duplicate-signers           High           signatures counted without ordering the signers",
+    "unvalidated-bridge-message  High           inbound message never marked consumed",
+    "flashloan-governance        High           voting power read at the current block",
     "reentrancy-benign           Low            state written after a call, read only here",
     "reentrancy-events           Low            event emitted after an external call",
     "reentrancy-unlimited-gas    Informational  state written after a gas-capped transfer",
