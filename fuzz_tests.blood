@@ -160,3 +160,124 @@ contract P {
     }
     assert warned
 }
+
+priv const CROSS: str = """
+pragma solidity 0.8.20;
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) public {
+        if (amount > 1000000) { return; }
+        balanceOf[to] += amount;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public returns (bool) {
+        if (balanceOf[from] < amount) { return false; }
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+contract Vault {
+    Token public token;
+    uint256 public totalDeposits;
+
+    function deposit(uint256 amount) public {
+        token.transferFrom(msg.sender, address(this), amount);
+        totalDeposits += amount;
+    }
+}
+
+contract Harness {
+    Token public token;
+    Vault public vault;
+
+    function echidna_solvent() public view returns (bool) {
+        return token.balanceOf(address(vault)) >= vault.totalDeposits();
+    }
+}
+"""
+
+priv fn fuzz_named(src: str, want: str, runs: u64) -> Report {
+    let u = slithered.parse.file("t.sol", src)
+    let opts = Options.standard()
+    opts.runs = runs
+    opts.seed = 7
+    for ci in 0..u.contracts.len() {
+        if u.contracts[ci].name == want {
+            return run(u, slithered.ast.Unit.flattened(u, u.contracts[ci]), opts)
+        }
+    }
+    run(u, u.contracts[0], opts)
+}
+
+test "fuzz breaks an invariant that spans two contracts" {
+    let report = fuzz_named(CROSS, "Harness", 200)
+    assert report.properties.len() == 1
+    assert report.failures.len() == 1
+    let bad = report.failures[0]
+    assert bad.property == "echidna_solvent"
+    // The call that breaks it is on Vault, not on the contract holding the property.
+    assert bad.steps.len() == 1
+    assert bad.steps[0].target == "Vault"
+    assert bad.steps[0].func == "deposit"
+}
+
+priv const REENTRANT: str = """
+pragma solidity 0.8.20;
+
+contract Vault {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable { balances[msg.sender] += msg.value; }
+
+    function withdraw() external {
+        uint256 amount = balances[msg.sender];
+        if (amount == 0) { return; }
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");
+        balances[msg.sender] = 0;
+    }
+}
+
+contract Attacker {
+    Vault public vault;
+    uint256 public hits;
+
+    function attack() external payable {
+        vault.deposit{value: msg.value}();
+        vault.withdraw();
+    }
+
+    receive() external payable {
+        if (hits < 1) { hits += 1; vault.withdraw(); }
+    }
+}
+
+contract Harness {
+    Vault public vault;
+    Attacker public bob;
+
+    function victimDeposits() external payable { vault.deposit{value: msg.value}(); }
+    function bobAttacks() external payable { bob.attack{value: msg.value}(); }
+
+    function echidna_victim_is_still_payable() public view returns (bool) {
+        return address(vault).balance >= vault.balances(address(this));
+    }
+}
+"""
+
+test "fuzz drains a vault through a second contract that re-enters on receive" {
+    let report = fuzz_named(REENTRANT, "Harness", 300)
+    assert report.failures.len() == 1
+    let bad = report.failures[0]
+    assert bad.property == "echidna_victim_is_still_payable"
+    // The victim must fund the vault before there is anything to steal, and the theft happens
+    // in a contract that is not the one holding the property.
+    assert bad.steps.len() == 2
+    assert bad.steps[0].func == "victimDeposits"
+    assert bad.steps[1].target == "Attacker"
+    assert bad.steps[1].func == "attack"
+}

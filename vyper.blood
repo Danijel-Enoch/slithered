@@ -1067,6 +1067,7 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         notes: std.mem.take(mut p.notes),
         library_types: [],
         tuple_calls: std.mem.take(mut p.tuple_calls),
+        new_calls: [],
     }
 }
 

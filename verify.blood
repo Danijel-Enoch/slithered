@@ -46,7 +46,7 @@ pub fn of_function(
         slithered.interp.Machine.set_balance(
             mut m, opts.sender, uint.U256.from_u64(1_000_000_000_000_000_000),
         )
-        let _ = slithered.interp.deploy(mut m, u, c, opts.sender)
+        let _ = slithered.interp.deploy_all(mut m, u, c.name, opts.sender)
         let _ = slithered.interp.invoke(
             mut m, u, c, f, inputs, opts.sender, uint.U256.ZERO, true,
         )

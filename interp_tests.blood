@@ -54,7 +54,7 @@ priv fn ready() -> (slithered.ast.Unit, Machine) {
 
 test "deploy runs the constructor" {
     let pair = ready()
-    assert slot(pair.1, "owner") == addr(1)
+    assert slot_value(pair.1, "owner") == addr(1)
 }
 
 test "deposit and withdraw move balances" {
@@ -63,10 +63,10 @@ test "deposit and withdraw move balances" {
     let m = pair.1
     let c = u.contracts[0]
     assert call_named(mut m, u, c, "deposit", [], addr(7), uint.U256.from_u64(100), false)? is .Ok
-    assert slot(m, "balances[7]") == uint.U256.from_u64(100)
-    assert slot(m, "total") == uint.U256.from_u64(100)
+    assert slot_value(m, "balances[7]") == uint.U256.from_u64(100)
+    assert slot_value(m, "total") == uint.U256.from_u64(100)
     assert call_named(mut m, u, c, "withdraw", [uint.U256.from_u64(30)], addr(7), uint.U256.ZERO, false)? is .Ok
-    assert slot(m, "balances[7]") == uint.U256.from_u64(70)
+    assert slot_value(m, "balances[7]") == uint.U256.from_u64(70)
     // Started with 1000, paid 100 in, took 30 back out.
     assert Machine.balance_of(m, addr(7)) == uint.U256.from_u64(930)
 }
@@ -87,9 +87,9 @@ test "a modifier gates the call" {
     let m = pair.1
     let c = u.contracts[0]
     assert call_named(mut m, u, c, "setOwner", [addr(5)], addr(9), uint.U256.ZERO, false)? is .Revert
-    assert slot(m, "owner") == addr(1)
+    assert slot_value(m, "owner") == addr(1)
     assert call_named(mut m, u, c, "setOwner", [addr(5)], addr(1), uint.U256.ZERO, false)? is .Ok
-    assert slot(m, "owner") == addr(5)
+    assert slot_value(m, "owner") == addr(5)
 }
 
 test "checked arithmetic panics like solidity 0.8" {
@@ -98,7 +98,7 @@ test "checked arithmetic panics like solidity 0.8" {
     let m = pair.1
     let c = u.contracts[0]
     let _ = call_named(mut m, u, c, "deposit", [], addr(7), uint.U256.from_u64(10), false)?
-    m.store.insert("balances[7]", word(uint.U256.MAX))
+    set_slot_value(mut m, "balances[7]", word(uint.U256.MAX))
     let halt = call_named(mut m, u, c, "deposit", [], addr(7), uint.U256.from_u64(1), false)?
     assert halt is .Panic
     assert m.reason == "arithmetic overflow in an addition"
@@ -146,11 +146,11 @@ contract V {
     let halt = call_named(mut m, u, c, "pay", [], addr(7), uint.U256.from_u64(500), false)?
     assert halt is .Revert
     assert m.reason == "sender cannot afford msg.value"
-    assert slot(m, "taken") == uint.U256.ZERO
+    assert slot_value(m, "taken") == uint.U256.ZERO
     assert Machine.balance_of(m, addr(7)) == uint.U256.from_u64(100)
     // Within its balance: the ether moves from the sender to the contract.
     assert call_named(mut m, u, c, "pay", [], addr(7), uint.U256.from_u64(60), false)? is .Ok
-    assert slot(m, "taken") == uint.U256.from_u64(60)
+    assert slot_value(m, "taken") == uint.U256.from_u64(60)
     assert Machine.balance_of(m, addr(7)) == uint.U256.from_u64(40)
     assert Machine.balance_of(m, m.this_addr) == uint.U256.from_u64(60)
 }
@@ -199,4 +199,92 @@ contract N {
     // Logical negation stays separate.
     assert call_named(mut m, u, c, "negate", one, addr(1), uint.U256.ZERO, false)? is .Ok
     assert m.ret.n == uint.U256.ZERO
+}
+
+priv const CROSS: str = """
+pragma solidity 0.8.20;
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+}
+
+contract Vault {
+    Token public token;
+    uint256 public totalDeposits;
+}
+
+contract Harness {
+    Token public token;
+    Vault public vault;
+    uint256 public totalDeposits;
+}
+"""
+
+test "a state variable typed as another contract is bound to that contract" {
+    let u = slithered.parse.file("t.sol", CROSS)
+    let m = Machine.new(true)
+    let at = deploy_all(mut m, u, "Harness", addr(1))
+    let token = Machine.address_of(m, "Token") ?? uint.U256.ZERO
+    let vault = Machine.address_of(m, "Vault") ?? uint.U256.ZERO
+    assert at == (Machine.address_of(m, "Harness") ?? uint.U256.ZERO)
+    assert !uint.U256.is_zero(token)
+    assert !uint.U256.is_zero(vault)
+    assert token != vault
+    // Vault.token was never assigned by a constructor; the declared type did the wiring.
+    assert Machine.instance_at(m, token) is .Some(_)
+}
+
+test "two contracts do not share a slot of the same name" {
+    let u = slithered.parse.file("t.sol", CROSS)
+    let m = Machine.new(true)
+    let _ = deploy_all(mut m, u, "Harness", addr(1))
+    let token = Machine.address_of(m, "Token") ?? uint.U256.ZERO
+    let vault = Machine.address_of(m, "Vault") ?? uint.U256.ZERO
+    m.this_addr = token
+    set_slot_value(mut m, "totalDeposits", small(11))
+    m.this_addr = vault
+    set_slot_value(mut m, "totalDeposits", small(22))
+    m.this_addr = token
+    assert slot_value(m, "totalDeposits") == uint.U256.from_u64(11)
+    m.this_addr = vault
+    assert slot_value(m, "totalDeposits") == uint.U256.from_u64(22)
+}
+
+
+test "a gas-stipend transfer does not hand control to the receiver" {
+    let src = """
+pragma solidity 0.8.20;
+
+contract Sink {
+    uint256 public hits;
+    receive() external payable { hits += 1; }
+}
+
+contract Payer {
+    Sink public sink;
+    function pay() external payable { payable(address(sink)).transfer(msg.value); }
+    function poke() external payable { (bool ok, ) = address(sink).call{value: msg.value}(""); require(ok); }
+}
+"""
+    let u = slithered.parse.file("t.sol", src)
+    let m = Machine.new(true)
+    let _ = deploy_all(mut m, u, "Payer", addr(1))
+    let payer = Machine.address_of(m, "Payer") ?? uint.U256.ZERO
+    let sink = Machine.address_of(m, "Sink") ?? uint.U256.ZERO
+    Machine.set_balance(mut m, addr(1), uint.U256.from_u64(1000))
+    let flat = slithered.ast.Unit.flattened(u, u.contracts[1])
+    m.this_addr = payer
+    let _ = call_named(
+        mut m, u, flat, "pay", [], addr(1), uint.U256.from_u64(5), false,
+    )?
+    m.this_addr = sink
+    // 2300 gas cannot run the hook, so the counter stays put.
+    assert slot_value(m, "hits") == uint.U256.ZERO
+    m.this_addr = payer
+    let _ = call_named(
+        mut m, u, flat, "poke", [], addr(1), uint.U256.from_u64(5), false,
+    )?
+    m.this_addr = sink
+    // A full-gas `call` does run it.
+    assert slot_value(m, "hits") == uint.U256.from_u64(1)
 }

@@ -169,7 +169,7 @@ pub fn fuzz_text(report: slithered.fuzz.Report) -> str {
 }
 
 priv fn step_text(step: slithered.fuzz.Step) -> str {
-    let s = "${step.func}("
+    let s = "${step.target}.${step.func}("
     for i in 0..step.args.len() {
         if i > 0 { s.push(", ") }
         s.push("${step.args[i]}")
@@ -201,7 +201,7 @@ pub fn fuzz_json(report: slithered.fuzz.Report) -> str {
                 args.push("${step.args[a]}")
             }
             seq.push(StepOut {
-                call: step.func.clone(),
+                call: "${step.target}.${step.func}",
                 args,
                 from: "${step.sender}",
                 value: "${step.value}",

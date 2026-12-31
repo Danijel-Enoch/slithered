@@ -6,7 +6,7 @@ over **Solidity, Vyper and deployed bytecode**:
 | Command | Does what | Comparable to |
 |---|---|---|
 | `slithered detect` | 67 static detectors, severity-ranked | Slither |
-| `slithered fuzz` | property fuzzing with call sequences and shrinking | Echidna |
+| `slithered fuzz` | property fuzzing over a whole multi-contract system, with shrinking | Echidna |
 | `slithered prove` | bounded symbolic checking with counterexamples | Halmos |
 
 All three run on one parser and one interpreter, so a rule, a fuzz run and a proof all see the same
@@ -128,14 +128,54 @@ fuzzing Token
 property failed: echidna_balance_under_1000
   echidna_balance_under_1000 returned false
   call sequence (shrunk from 5 calls):
-    airdrop() from 1
-    backdoor(1) from 1
+    Token.airdrop() from 1
+    Token.backdoor(1) from 1
 ```
 
 Each run deploys the contract fresh, sends a random sequence of transactions from three addresses,
 and checks every property after each one. A failing sequence is then shrunk — steps are dropped and
 arguments driven toward zero — until the shortest sequence that still breaks the property is left.
 Reverted transactions roll storage and balances back, as a real transaction would.
+
+### Invariants across contracts
+
+Every contract in the file is deployed, each at its own address and with its own storage, and the
+fuzzer calls functions on **all** of them — the equivalent of Echidna's `allContracts: true`. A
+property can therefore read state from more than one contract, and the call that breaks it can
+land on a contract other than the one holding the property:
+
+```solidity
+contract Harness {
+    Token public token;
+    Vault public vault;
+    constructor() { token = new Token(); vault = new Vault(token); }
+
+    function echidna_vault_is_solvent() public view returns (bool) {
+        return token.balanceOf(address(vault)) >= vault.totalDeposits();
+    }
+}
+```
+
+```
+property failed: echidna_vault_is_solvent
+  call sequence (shrunk from 2 calls):
+    Vault.deposit(1) from 3
+```
+
+The wiring is inferred: a state variable or constructor parameter whose declared type is another
+contract in the file resolves to that contract's instance, so a harness works whether or not it
+spells out the deployments. External calls run the callee's real code against its own storage, a
+reverting callee rolls back and takes its caller with it, and a plain `call{value: x}` runs the
+receiver's `receive`/`fallback` — which is what lets an attacker contract re-enter:
+
+```
+property failed: echidna_victim_is_still_payable
+  call sequence (shrunk from 3 calls):
+    Harness.victimDeposits() from 3 with value 1
+    Attacker.attack() from 2 with value 1
+```
+
+`bench/cross/` holds these cases and `python3 bench/compare_cross.py` runs them against echidna.
 
 Options: `--runs`, `--seq`, `--seed` (runs are fully reproducible), `--no-shrink`, `--contract`,
 `--json`.
@@ -247,19 +287,23 @@ Worth knowing before you trust a green result:
   followed, so a guard whose revert happens in another module is invisible. On snekmate this
   costs exactly one false positive, recorded in `bench/VERDICTS.md`. Following imports means
   merging two expression arenas, which is the next real piece of work on the Vyper side.
-- **No EVM.** There is no bytecode interpreter, no gas and no second contract. Bytecode input is
-  decompiled to Solidity and then read as source — what heimdall could not recover, slithered
-  cannot see. An external call moves ether and
-  returns success without running any callee code, so *reentrancy is found by `detect`, not by
-  `fuzz`*.
+- **No EVM and no gas.** Bytecode input is decompiled to Solidity and then read as source — what
+  heimdall could not recover, slithered cannot see. A call to an address outside the unit still
+  returns success without running anything, because there is nothing to run.
+- **Gas is not metered.** `transfer`/`send` are treated as unable to call back (the 2300-gas
+  stipend) and a low-level `call` as able to; nothing finer than that is modelled.
 - **`int256` is modelled as unsigned.** Signed comparisons and signed overflow are wrong.
 - **`prove` searches, it does not prove.** Its output says so: "no counterexample in N path(s)".
   The search is exact for linear integer comparisons, uses the function's own constants as a
   dictionary for non-linear and bitwise ones, and falls back to random probing beyond that. A
   constraint with nothing to latch onto is simply not covered. For an actual proof, use Halmos.
-- **`fuzz` has no second contract.** A reentrancy harness that needs an attacker contract to call
-  back in cannot be expressed, which is why reentrancy is a `detect` finding here, not a `fuzz`
-  one.
+- **Deployment is inferred, not scripted.** Every contract in the file is deployed once, and
+  anything typed as one of them — a state variable or a constructor parameter — is wired to that
+  instance. There is no way to deploy two of the same contract, or to deploy contracts from
+  separate files together.
+- **Sequence search is weaker than echidna's.** `bench/cross/OpenAllowance.sol` needs
+  `--runs 3000 --seq 5` where echidna finds it at its default limit. Argument values are drawn
+  from a fixed dictionary plus the deployed addresses; they are not learned from the corpus.
 
 ## License
 

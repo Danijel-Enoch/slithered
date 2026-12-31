@@ -31,10 +31,21 @@ pub enum PropKind {
 
 /// One transaction in a counterexample sequence.
 pub struct Step {
+    /// Which deployed contract the call is aimed at. A system is fuzzed as a whole, so a step
+    /// has to say where it lands as well as what it calls.
+    pub target: str
     pub func: str
     pub args: Vec<uint.U256>
     pub sender: uint.U256
     pub value: uint.U256
+}
+
+/// One callable entry point in the deployed system.
+pub struct Site {
+    pub contract: str
+    pub name: str
+    pub ci: u64
+    pub fi: u64
 }
 
 /// A property that broke, with the shortest sequence that breaks it.
@@ -92,13 +103,10 @@ pub fn run(
     opts: Options,
 ) -> Report {
     let props: Vec<str> = []
-    let callable: Vec<u64> = []
     for i in 0..c.funcs.len() {
         if is_property(c.funcs[i]) { props.push(c.funcs[i].name.clone()) }
-        if is_callable(c.funcs[i]) || (opts.assertion_mode && is_assert_target(c.funcs[i])) {
-            callable.push(i)
-        }
     }
+    let callable = sites(u, opts)
     let report = Report {
         contract: c.name.clone(),
         properties: props.clone(),
@@ -111,13 +119,14 @@ pub fn run(
         report.notes.push("no callable functions found")
         return report
     }
-    if opts.seq_len > 1 && !writes_any_state(u, c, callable) {
+    if opts.seq_len > 1 && !writes_any_state(u, callable) {
         report.notes.push(
             "no function writes storage, so call sequences longer than one add nothing; `--seq 1` runs the same search faster",
         )
     }
     let rng = std.rand.seeded(opts.seed)
     let who = senders()
+    let pool = address_pool(u)
     // Coverage-guided corpus: sequences that reached a new statement are kept and mutated,
     // which is what lets a long run of the same call reach deep states.
     let corpus: Vec<Vec<Step>> = []
@@ -133,12 +142,9 @@ pub fn run(
             let step = if k < seed_steps.len() {
                 clone_step(seed_steps[k])
             } else {
-                next_step(mut rng, c, callable, who, steps)
+                next_step(mut rng, u, callable, who, pool, steps)
             }
-            let .Some(fi) = find(c, step.func) else { continue(k + 1) }
-            let halt = slithered.interp.invoke(
-                mut m, u, c, c.funcs[fi], step.args, step.sender, step.value, false,
-            )
+            let .Some(halt) = run_step(mut m, u, callable, step) else { continue(k + 1) }
             report.calls += 1
             let called = step.func.clone()
             steps.push(step)
@@ -164,16 +170,71 @@ pub fn run(
     report
 }
 
+/// Every function a transaction could call, across every contract the unit puts on chain. The
+/// bug in a multi-contract system is usually reached by calling the *other* contract, so the
+/// surface has to be the whole system and not just the one holding the properties.
+priv fn sites(u: slithered.ast.Unit, opts: Options) -> Vec<Site> {
+    let out: Vec<Site> = []
+    let picked = slithered.interp.deployable_contracts(u)
+    for i in 0..picked.len() {
+        let ci: u64 = picked[i]
+        let flat = slithered.ast.Unit.flattened(u, u.contracts[ci])
+        for fi in 0..flat.funcs.len() {
+            let f = flat.funcs[fi]
+            if is_property(f) { continue }
+            // Ether arriving is modelled by the transfer that sends it, not by naming the hook.
+            if f.name == "receive" || f.name == "fallback" { continue }
+            if is_callable(f) || (opts.assertion_mode && is_assert_target(f)) {
+                out.push(Site {
+                    contract: u.contracts[ci].name.clone(),
+                    name: f.name.clone(),
+                    ci,
+                    fi,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Runs one step against the contract it names. Switching `this_addr` is what makes the call
+/// land in that instance's storage; everything else is an ordinary invocation.
+priv fn run_step(
+    mut m: slithered.interp.Machine,
+    u: slithered.ast.Unit,
+    callable: Vec<Site>,
+    step: Step,
+) -> Option<slithered.interp.Halt> {
+    let .Some(si) = site_of(callable, step) else { return .None }
+    let site = callable[si]
+    let flat = slithered.ast.Unit.flattened(u, u.contracts[site.ci])
+    let .Some(at) = slithered.interp.Machine.address_of(m, site.contract) else { return .None }
+    m.this_addr = at
+    .Some(slithered.interp.invoke(
+        mut m, u, flat, flat.funcs[site.fi], step.args, step.sender, step.value, false,
+    ))
+}
+
+/// The site a step names, if the system still has it.
+priv fn site_of(callable: Vec<Site>, step: Step) -> Option<u64> {
+    for i in 0..callable.len() {
+        if callable[i].contract == step.target && callable[i].name == step.func {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// True when at least one callable function writes a state variable.
 priv fn writes_any_state(
     u: slithered.ast.Unit,
-    c: slithered.ast.Contract,
-    callable: Vec<u64>,
+    callable: Vec<Site>,
 ) -> bool {
     for i in 0..callable.len() {
-        let fl = slithered.flow.Flow.of(u, c.funcs[callable[i]])
+        let flat = slithered.ast.Unit.flattened(u, u.contracts[callable[i].ci])
+        let fl = slithered.flow.Flow.of(u, flat.funcs[callable[i].fi])
         for w in 0..fl.writes.len() {
-            if slithered.detect.is_state(c, fl.writes[w].name) { return true }
+            if slithered.detect.is_state(flat, fl.writes[w].name) { return true }
         }
     }
     false
@@ -194,32 +255,42 @@ priv fn pick_seed(mut rng: std.rand.Rng, corpus: Vec<Vec<Step>>) -> Vec<Step> {
 }
 
 priv fn clone_step(s: Step) -> Step {
-    Step { func: s.func.clone(), args: s.args.clone(), sender: s.sender, value: s.value }
+    Step {
+        target: s.target.clone(),
+        func: s.func.clone(),
+        args: s.args.clone(),
+        sender: s.sender,
+        value: s.value,
+    }
 }
 
 /// Picks the next call, with a bias toward repeating the last one so streaks happen.
 priv fn next_step(
     mut rng: std.rand.Rng,
-    c: slithered.ast.Contract,
-    callable: Vec<u64>,
+    u: slithered.ast.Unit,
+    callable: Vec<Site>,
     who: Vec<uint.U256>,
+    pool: Vec<uint.U256>,
     steps: Vec<Step>,
 ) -> Step {
     let repeat = steps.len() > 0 && std.rand.Rng.below(mut rng, 100) < 35
     let pick = if repeat {
-        find(c, steps[steps.len() - 1].func) ?? callable[std.rand.Rng.below(mut rng, callable.len())]
+        site_of(callable, steps[steps.len() - 1]) ?? std.rand.Rng.below(mut rng, callable.len())
     } else {
-        callable[std.rand.Rng.below(mut rng, callable.len())]
+        std.rand.Rng.below(mut rng, callable.len())
     }
-    let f = c.funcs[pick]
+    let site = callable[pick]
+    let flat = slithered.ast.Unit.flattened(u, u.contracts[site.ci])
+    let f = flat.funcs[site.fi]
     let sender = if repeat {
         steps[steps.len() - 1].sender
     } else {
         who[std.rand.Rng.below(mut rng, who.len())]
     }
     Step {
+        target: site.contract.clone(),
         func: f.name.clone(),
-        args: gen_args(mut rng, f),
+        args: gen_args(mut rng, u, pool, f),
         sender,
         value: gen_value(mut rng, f),
     }
@@ -289,7 +360,9 @@ priv fn fresh(
     for i in 0..who.len() {
         slithered.interp.Machine.set_balance(mut m, who[i], uint.U256.from_u64(1_000_000_000_000_000_000))
     }
-    let _ = slithered.interp.deploy(mut m, u, c, slithered.interp.addr(1))
+    // Everything in the unit goes on chain, so a property that spans two contracts has two
+    // contracts to read.
+    let _ = slithered.interp.deploy_all(mut m, u, c.name, slithered.interp.addr(1))
     m
 }
 
@@ -311,6 +384,9 @@ priv fn first_broken(
     c: slithered.ast.Contract,
     props: Vec<str>,
 ) -> Option<u64> {
+    // A step may have left `this_addr` on whichever contract it drove; the properties belong to
+    // the contract under test and must be read from its own storage.
+    if slithered.interp.Machine.address_of(m, c.name) is .Some(at) { m.this_addr = at }
     for i in 0..props.len() {
         let name: str = props[i]
         let snap = slithered.interp.Machine.snapshot(m)
@@ -343,13 +419,43 @@ priv fn gen_word(mut rng: std.rand.Rng) -> uint.U256 {
     }
 }
 
-priv fn gen_arg(mut rng: std.rand.Rng, ty: str) -> uint.U256 {
-    if ty.starts_with("address") {
-        let who = senders()
-        return match std.rand.Rng.below(mut rng, 5) {
+/// Every address worth passing as an argument: the senders, and the address of each contract the
+/// unit deploys. Without the latter, a call like `token.transferFrom(escrow, ...)` is unreachable
+/// — the one address that matters is the one random generation never produces.
+priv fn address_pool(u: slithered.ast.Unit) -> Vec<uint.U256> {
+    let pool = senders()
+    let picked = slithered.interp.deployable_contracts(u)
+    for i in 0..picked.len() {
+        pool.push(slithered.interp.instance_address(picked[i]))
+    }
+    pool
+}
+
+/// The address of the contract a parameter is declared as, if it is declared as one.
+priv fn typed_address(u: slithered.ast.Unit, ty: str) -> Option<uint.U256> {
+    let picked = slithered.interp.deployable_contracts(u)
+    for i in 0..picked.len() {
+        if u.contracts[picked[i]].name == ty {
+            return .Some(slithered.interp.instance_address(picked[i]))
+        }
+    }
+    .None
+}
+
+priv fn gen_arg(
+    mut rng: std.rand.Rng,
+    u: slithered.ast.Unit,
+    pool: Vec<uint.U256>,
+    ty: str,
+) -> uint.U256 {
+    // A parameter declared as a contract is almost always meant to be that contract.
+    if typed_address(u, ty) is .Some(a) {
+        if std.rand.Rng.below(mut rng, 10) < 9 { return a }
+    }
+    if ty.starts_with("address") || typed_address(u, ty) is .Some(_) {
+        return match std.rand.Rng.below(mut rng, 8) {
             0 => uint.U256.ZERO,
-            1 => slithered.interp.addr(999),
-            _ => who[std.rand.Rng.below(mut rng, who.len())],
+            _ => pool[std.rand.Rng.below(mut rng, pool.len())],
         }
     }
     if ty.starts_with("bool") {
@@ -361,10 +467,15 @@ priv fn gen_arg(mut rng: std.rand.Rng, ty: str) -> uint.U256 {
     gen_word(mut rng)
 }
 
-priv fn gen_args(mut rng: std.rand.Rng, f: slithered.ast.Func) -> Vec<uint.U256> {
+priv fn gen_args(
+    mut rng: std.rand.Rng,
+    u: slithered.ast.Unit,
+    pool: Vec<uint.U256>,
+    f: slithered.ast.Func,
+) -> Vec<uint.U256> {
     let args: Vec<uint.U256> = []
     for i in 0..f.params.len() {
-        args.push(gen_arg(mut rng, f.params[i].ty))
+        args.push(gen_arg(mut rng, u, pool, f.params[i].ty))
     }
     args
 }
@@ -385,6 +496,7 @@ priv fn clone_steps(steps: Vec<Step>) -> Vec<Step> {
     let out: Vec<Step> = []
     for i in 0..steps.len() {
         out.push(Step {
+            target: steps[i].target.clone(),
             func: steps[i].func.clone(),
             args: steps[i].args.clone(),
             sender: steps[i].sender,
@@ -399,6 +511,7 @@ priv fn without(steps: Vec<Step>, drop_at: u64) -> Vec<Step> {
     for i in 0..steps.len() {
         if i == drop_at { continue }
         out.push(Step {
+            target: steps[i].target.clone(),
             func: steps[i].func.clone(),
             args: steps[i].args.clone(),
             sender: steps[i].sender,
@@ -419,11 +532,9 @@ pub fn replays(
 ) -> bool {
     let m = fresh(u, c, opts)
     let props: Vec<str> = [property.clone()]
+    let callable = sites(u, opts)
     for i in 0..steps.len() {
-        let .Some(fi) = find(c, steps[i].func) else { continue }
-        let halt = slithered.interp.invoke(
-            mut m, u, c, c.funcs[fi], steps[i].args.clone(), steps[i].sender, steps[i].value, false,
-        )
+        let .Some(halt) = run_step(mut m, u, callable, steps[i]) else { continue }
         if kind is .Assertion {
             if halt is .Panic { return true }
             continue

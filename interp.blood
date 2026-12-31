@@ -69,6 +69,11 @@ pub struct Machine {
     pub checked: bool
     pub unchecked_depth: u64
     pub ext_calls: u64
+    /// Address key -> index into `u.contracts`, for every contract deployed in this run. An
+    /// external call to an address in here is run for real instead of assumed to succeed.
+    pub instances: Map<str, u64>
+    /// Contract name -> the address it was deployed at.
+    pub addr_of: Map<str, uint.U256>
     pub notes: Vec<str>
     pub covered: Set<u64>
     priv mod_func: str
@@ -125,6 +130,8 @@ pub fn Machine.new(checked: bool) -> Machine {
         checked,
         unchecked_depth: 0,
         ext_calls: 0,
+        instances: Map.new(),
+        addr_of: Map.new(),
         notes: [],
         covered: [],
         mod_func: "",
@@ -247,6 +254,84 @@ priv fn scale_lin(mut l: Lin, by: uint.U256) {
 
 // ------------------------------------------------------------------- deploy
 
+/// `IERC20 public token` and `Token token` both name the type `Token`/`IERC20`; strip any
+/// location or visibility noise the declaration carried.
+priv fn base_type(ty: str) -> str {
+    let t: view str = ty.trim()
+    let cut = t.find(" ") ?? t.len()
+    let head: view str = t[0..cut]
+    let brack = head.find("[") ?? head.len()
+    head[0..brack].clone()
+}
+
+/// A contract that can be put on chain: not an interface, not a library, not abstract.
+priv fn deployable(c: slithered.ast.Contract) -> bool {
+    if c.kind == "interface" || c.kind == "library" || c.kind == "file" { return false }
+    for i in 0..c.funcs.len() {
+        // An unimplemented function means the contract cannot be deployed on its own.
+        if !c.funcs[i].has_body && !c.funcs[i].is_modifier { return false }
+    }
+    true
+}
+
+/// The index of the contract living at `who`, if one does.
+pub fn Machine.instance_at(m: Machine, who: uint.U256) -> Option<u64> {
+    m.instances.lookup(key_of(who))
+}
+
+/// The indices of every contract in the unit that can be put on chain. `fuzz` builds its call
+/// surface from the same list `deploy_all` deploys, so the two cannot drift.
+pub fn deployable_contracts(u: slithered.ast.Unit) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ci in 0..u.contracts.len() {
+        if deployable(slithered.ast.Unit.flattened(u, u.contracts[ci])) { out.push(ci) }
+    }
+    out
+}
+
+/// Where the contract at index `ci` is deployed. Fixed by the index so a caller can work out the
+/// address of everything in the unit without holding a machine.
+pub fn instance_address(ci: u64) -> uint.U256 { addr(0x1000 + ci) }
+
+/// The address a contract was deployed at, by name.
+pub fn Machine.address_of(m: Machine, name: str) -> Option<uint.U256> {
+    m.addr_of.lookup(name)
+}
+
+/// Deploys every deployable contract in the unit, each at its own address, then returns the
+/// address of `want` so the caller can run against it.
+///
+/// Addresses are assigned before any constructor runs, so a constructor that reads a sibling's
+/// address sees it. Constructors then run in declaration order.
+pub fn deploy_all(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    want: str,
+    deployer: uint.U256,
+) -> uint.U256 {
+    let picked = deployable_contracts(u)
+    for i in 0..picked.len() {
+        let ci: u64 = picked[i]
+        let at = instance_address(ci)
+        m.instances.insert(key_of(at), ci)
+        m.addr_of.insert(u.contracts[ci].name.clone(), at)
+    }
+    let target = m.addr_of.lookup(want.clone()) ?? addr(999)
+    for i in 0..picked.len() {
+        let ci: u64 = picked[i]
+        let flat = slithered.ast.Unit.flattened(u, u.contracts[ci])
+        m.this_addr = m.addr_of.lookup(u.contracts[ci].name) ?? addr(999)
+        m.locals.clear()
+        m.halt = .Ok
+        m.reason = ""
+        let _ = deploy(mut m, u, flat, deployer)
+    }
+    m.this_addr = target
+    m.halt = .Ok
+    m.reason = ""
+    target
+}
+
 /// Writes the declared initial values and runs the constructor.
 pub fn deploy(
     mut m: Machine,
@@ -260,16 +345,38 @@ pub fn deploy(
     for i in 0..c.state.len() {
         let v = c.state[i]
         if v.name == "" { continue }
-        let init = if v.init is .Some(e) { eval(mut m, u, c, e) } else { zero() }
-        m.store.insert(v.name.clone(), init)
+        // A state variable whose declared type is another deployed contract is bound to that
+        // contract's instance, which is how the wiring between them comes about.
+        let init = if v.init is .Some(e) {
+            eval(mut m, u, c, e)
+        } else if m.addr_of.lookup(base_type(v.ty)) is .Some(a) {
+            word(a)
+        } else {
+            zero()
+        }
+        m.store.insert(slot(m, v.name), init)
     }
     for i in 0..c.funcs.len() {
         if c.funcs[i].is_constructor {
             m.locals.clear()
-            let _ = run_function(mut m, u, c, c.funcs[i], [])
+            let _ = run_function(mut m, u, c, c.funcs[i], wiring_args(m, c.funcs[i]))
         }
     }
     m.halt
+}
+
+/// Constructor arguments for an automatic deployment. A parameter declared as another deployed
+/// contract is handed that contract's instance, which is how `constructor(Token t)` ends up
+/// wired without anyone writing the deployment script.
+priv fn wiring_args(m: Machine, f: slithered.ast.Func) -> Vec<Val> {
+    let args: Vec<Val> = []
+    for i in 0..f.params.len() {
+        args.push(match m.addr_of.lookup(base_type(f.params[i].ty)) {
+            .Some(a) => word(a),
+            .None => zero(),
+        })
+    }
+    args
 }
 
 /// Calls one function with concrete arguments; symbolic shadows come from `symbolic`.
@@ -552,9 +659,29 @@ priv fn place_key(
     }
 }
 
+/// Storage belongs to an address, not to the program. Prefixing every slot with the executing
+/// instance is what lets two contracts hold the same variable name without sharing it.
+priv fn slot(m: Machine, key: str) -> str {
+    let s = key_of(m.this_addr)
+    s.push("/")
+    s.push(key)
+    s
+}
+
+/// Writes a storage slot of the executing instance directly, for a caller that needs to put the
+/// contract into a state its own functions would take too long to reach.
+priv fn set_slot_value(mut m: Machine, key: str, v: Val) {
+    m.store.insert(slot(m, key), v)
+}
+
+/// Reads a storage slot of the executing instance by its flattened key, e.g. `balances[1]`.
+priv fn slot_value(m: Machine, key: str) -> uint.U256 {
+    (m.store.lookup(slot(m, key)) ?? zero()).n
+}
+
 priv fn read_key(m: Machine, key: str) -> Val {
     if m.locals.lookup(key.clone()) is .Some(v) { return v }
-    m.store.lookup(key.clone()) ?? zero()
+    m.store.lookup(slot(m, key)) ?? zero()
 }
 
 priv fn write_key(mut m: Machine, key: str, v: Val) {
@@ -562,7 +689,7 @@ priv fn write_key(mut m: Machine, key: str, v: Val) {
         m.locals.insert(key.clone(), v)
         return
     }
-    m.store.insert(key.clone(), v)
+    m.store.insert(slot(m, key), v)
 }
 
 // -------------------------------------------------------------- expressions
@@ -611,7 +738,7 @@ priv fn eval(
             }
             last
         },
-        .Call { callee, args, opts, opt_vals } => call(mut m, u, c, callee, args, opts, opt_vals),
+        .Call { callee, args, opts, opt_vals } => call(mut m, u, c, id, callee, args, opts, opt_vals),
     }
 }
 
@@ -788,6 +915,7 @@ priv fn call(
     mut m: Machine,
     u: slithered.ast.Unit,
     c: slithered.ast.Contract,
+    id: u64,
     callee: u64,
     args: Vec<u64>,
     opts: Vec<str>,
@@ -872,11 +1000,103 @@ priv fn call(
         return result
     }
     if base_text != "" {
+        let to = receiver_address(mut m, u, c, callee, base_text)
+        if Machine.instance_at(m, to) is .Some(ci) {
+            let attached = option_value(mut m, u, c, opts, opt_vals)
+            return cross_call(mut m, u, ci, to, name, vals, attached)
+        }
         m.ext_calls += 1
         m.notes.push("unmodelled external call to `$base_text.$name`")
         return truth(true)
     }
+    // `new Token(...)` and the interface cast `Token(addr)` parse the same; only the recorded
+    // `new` tells them apart. A deployment resolves to that contract's instance, while a cast
+    // keeps whatever address it was handed.
+    if m.addr_of.lookup(name.clone()) is .Some(deployed) {
+        if is_new(u, id) { return word(deployed) }
+        if vals.len() == 1 { return vals[0] }
+        return word(deployed)
+    }
     zero()
+}
+
+/// True when this call expression was written `new X(...)`.
+priv fn is_new(u: slithered.ast.Unit, callee: u64) -> bool {
+    for i in 0..u.new_calls.len() {
+        if u.new_calls[i] == callee { return true }
+    }
+    false
+}
+
+/// Runs `name` on the contract living at `to`, as a real call: its own storage, `msg.sender` set
+/// to the caller, attached ether moved, and a revert that rolls the whole thing back.
+priv fn cross_call(
+    mut m: Machine,
+    u: slithered.ast.Unit,
+    ci: u64,
+    to: uint.U256,
+    name: str,
+    vals: Vec<Val>,
+    attached: uint.U256,
+) -> Val {
+    m.ext_calls += 1
+    if m.depth > 16 {
+        m.halt = .Budget
+        m.reason = "call depth limit"
+        return zero()
+    }
+    let target = slithered.ast.Unit.flattened(u, u.contracts[ci])
+    let found = find_func(target, name)
+    // A public state variable is read through a generated getter that has no body to run, so
+    // `token.balanceOf(who)` is the slot `balanceOf[who]`.
+    if found is .None {
+        let key = name.clone()
+        for i in 0..vals.len() {
+            key.push("[")
+            key.push(key_of(vals[i].n))
+            key.push("]")
+        }
+        let saved_this = m.this_addr
+        m.this_addr = to
+        let got = read_key(m, key)
+        m.this_addr = saved_this
+        return got
+    }
+    if !uint.U256.is_zero(attached) {
+        let have = Machine.balance_of(m, m.this_addr)
+        if uint.U256.lt(have, attached) {
+            m.halt = .Revert
+            m.reason = "call value exceeds balance"
+            return zero()
+        }
+        Machine.set_balance(mut m, m.this_addr, uint.U256.wrapping_sub(have, attached))
+        Machine.set_balance(mut m, to, uint.U256.wrapping_add(Machine.balance_of(m, to), attached))
+    }
+    let snap = Machine.snapshot(m)
+    let saved_this = m.this_addr
+    let saved_sender = m.sender
+    let saved_value = m.value
+    let saved_locals = std.mem.take(mut m.locals)
+    m.this_addr = to
+    m.sender = saved_this
+    m.value = attached
+    m.depth += 1
+    let fi = found ?? 0
+    let flow = run_function(mut m, u, target, target.funcs[fi], vals)
+    let result = m.ret
+    m.depth -= 1
+    m.locals = saved_locals
+    m.this_addr = saved_this
+    m.sender = saved_sender
+    m.value = saved_value
+    // A high-level call that reverts takes the caller down with it. Only `try`/`catch` and the
+    // low-level forms turn that into a false return, and those come through `external_send`.
+    if m.halt is .Revert || m.halt is .Panic {
+        Machine.restore(mut m, snap)
+        return zero()
+    }
+    if flow is .Stopped { return zero() }
+    result
 }
 
 priv fn external_send(
@@ -907,7 +1127,30 @@ priv fn external_send(
     Machine.set_balance(mut m, m.this_addr, uint.U256.wrapping_sub(have, amount))
     let theirs = Machine.balance_of(m, target)
     Machine.set_balance(mut m, target, uint.U256.wrapping_add(theirs, amount))
+    // Receiving ether runs code. This is the whole of reentrancy: an attacker contract in the
+    // same unit gets control here, before the caller has finished.
+    if Machine.instance_at(m, target) is .Some(ci) {
+        let hook = receiver_hook(u, ci)
+        // shortcut: `transfer` and `send` forward 2300 gas, which cannot call back, so their
+        // hook is not run at all; revisit if a rule needs a receiver that reverts on 2300 gas.
+        if hook != "" && !(name == "transfer" || name == "send") {
+            let _ = cross_call(mut m, u, ci, target, hook, [], uint.U256.ZERO)
+            if m.halt is .Revert || m.halt is .Panic {
+                m.halt = .Ok
+                m.reason = ""
+                return truth(false)
+            }
+        }
+    }
     truth(true)
+}
+
+/// The function that runs when a contract is sent ether with no calldata.
+priv fn receiver_hook(u: slithered.ast.Unit, ci: u64) -> str {
+    let flat = slithered.ast.Unit.flattened(u, u.contracts[ci])
+    if find_func(flat, "receive") is .Some(_) { return "receive" }
+    if find_func(flat, "fallback") is .Some(_) { return "fallback" }
+    ""
 }
 
 /// The ether attached with `call{value: x}`, if any.
@@ -976,7 +1219,33 @@ priv fn parse_num(text: str) -> uint.U256 {
         return uint.U256.parse_hex(text[2..]) ?? uint.U256.ZERO
     }
     let clean = text.replace("_", "")
-    uint.U256.parse_dec(clean) ?? uint.U256.ZERO
+    // Solidity writes large constants in scientific notation: `1e24`, and `2.5e18` when the
+    // result is still a whole number. Reading those as zero quietly disables every guard
+    // written against them.
+    let at = exponent_at(clean)
+    if at >= clean.len() { return uint.U256.parse_dec(clean) ?? uint.U256.ZERO }
+    let exp = std.num.parse_u64(clean[at + 1..]) ?? 0
+    let mantissa = clean[0..at].clone()
+    let dot = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa[0..dot].clone()
+    if dot < mantissa.len() { digits.push(mantissa[dot + 1..]) }
+    let frac = if dot >= mantissa.len() { 0 } else { mantissa.len() - dot - 1 }
+    // A mantissa with more decimals than the exponent can absorb is not an integer.
+    if frac > exp { return uint.U256.ZERO }
+    let n = uint.U256.parse_dec(digits) ?? uint.U256.ZERO
+    for i in 0..(exp - frac) {
+        n = uint.U256.wrapping_mul_u64(n, 10)
+    }
+    n
+}
+
+/// The index of the `e`/`E` that introduces an exponent, or the length when there is none.
+priv fn exponent_at(clean: str) -> u64 {
+    for i in 0..clean.len() {
+        let c: u8 = clean.byte(i)
+        if c == 'e' || c == 'E' { return i }
+    }
+    clean.len()
 }
 
 priv fn hash_text(text: str) -> uint.U256 {
@@ -1023,7 +1292,3 @@ pub fn merge_notes(mut into: Vec<str>, from: Vec<str>) {
     }
 }
 
-/// Reads a storage slot by its flattened key, e.g. `balances[1]`.
-priv fn slot(m: Machine, key: str) -> uint.U256 {
-    (m.store.lookup(key) ?? zero()).n
-}

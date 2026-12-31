@@ -9,6 +9,7 @@ pub struct Parser {
     priv notes: Vec<str>
     priv library_types: Vec<str>
     priv tuple_calls: Vec<u64>
+    priv new_calls: Vec<u64>
 }
 
 priv fn is_at(p: Parser, s: str) -> bool { p.toks[p.at].text == s }
@@ -386,7 +387,13 @@ priv fn parse_unary(mut p: Parser) -> u64 {
         bump(mut p)
         return parse_unary(mut p)
     }
-    if is_at(p, "new") || is_at(p, "delete") {
+    if is_at(p, "new") {
+        bump(mut p)
+        let made = parse_unary(mut p)
+        p.new_calls.push(made)
+        return made
+    }
+    if is_at(p, "delete") {
         bump(mut p)
         return parse_unary(mut p)
     }
@@ -1175,6 +1182,7 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         notes: [],
         library_types: [],
         tuple_calls: [],
+        new_calls: [],
     }
     let contracts: Vec<slithered.ast.Contract> = []
     let pragma = ""
@@ -1256,5 +1264,6 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         notes: std.mem.take(mut p.notes),
         library_types: std.mem.take(mut p.library_types),
         tuple_calls: std.mem.take(mut p.tuple_calls),
+        new_calls: std.mem.take(mut p.new_calls),
     }
 }

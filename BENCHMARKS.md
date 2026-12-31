@@ -50,6 +50,7 @@ Corpora:
 | [`pcaversaccio/snekmate`](https://github.com/pcaversaccio/snekmate) | 25 Vyper modules | audited production Vyper: the Vyper front end's false-positive test |
 | `bench/bytecode` | 1 contract, source + runtime bytecode | does a finding survive the trip through decompilation |
 | `bench/fuzz` | 4 property contracts | one reachable-in-2-calls bug, one deep-state bug, one sound property, one arithmetic panic |
+| `bench/cross` | 4 multi-contract systems | invariants that read state from two contracts, including one only an attacker contract can break |
 | `bench/prove` | 11 `check_` functions | linear, non-linear, bitwise, symbolic-loop and unsatisfiable cases |
 
 ---
@@ -416,6 +417,80 @@ made it reachable:
 
 ---
 
+## 4b. Invariants that span two contracts
+
+`python3 bench/compare_cross.py`
+
+Every contract in the file is deployed at its own address with its own storage, and the fuzzer
+calls functions on all of them. Echidna needs `allContracts: true` for the same thing, which
+`bench/cross/echidna.yaml` sets, so the comparison is like-for-like.
+
+```
+case                    expect |   echidna    secs |  slithered    secs  calls
+--------------------------------------------------------------------------------
+SolventVault               bug |     FOUND    1.93 |      FOUND    0.00      2
+ReentrantDrain             bug |     FOUND    3.11 |      FOUND    0.01    128
+OpenAllowance              bug |     FOUND    5.82 |      FOUND    0.04   9840
+                               |                   | needed --runs 3000 --seq 5
+SafeEscrow               clean |     clean    3.24 |      clean    0.06  15000
+
+correct verdicts — echidna 4/4, slithered 4/4
+```
+
+| case | the bug |
+|---|---|
+| `SolventVault` | a vault ignores the `bool` from a non-reverting `transferFrom` and credits a depositor who sent nothing. Only the token knows the transfer did not happen. |
+| `ReentrantDrain` | an attacker contract re-enters on `receive` and is paid twice, out of another depositor's money. |
+| `OpenAllowance` | the escrow is correct, but the token it trusts has no allowance check, so a third party moves the escrow's balance with a call the escrow never makes. |
+| `SafeEscrow` | the same shape written correctly — the control. |
+
+`ReentrantDrain` is the case the README used to list as impossible: "a reentrancy harness that
+needs an attacker contract to call back in cannot be expressed". It is now two calls.
+
+### What had to change
+
+The interpreter held one contract's storage in a flat map and answered every external call with
+`true`. Four changes made the above work, and none of them touched a detector:
+
+| change | why |
+|---|---|
+| storage keyed by instance | two contracts can hold a `totalDeposits` without sharing it |
+| a real dispatch on external calls | the callee's own code runs against its own storage; a public state variable is served as a generated getter; a reverting callee rolls back and takes its caller down |
+| `receive`/`fallback` on a value transfer | this *is* reentrancy. `transfer`/`send` deliberately do not fire it — 2300 gas cannot call back — and a low-level `call` does |
+| the whole system in the call surface | the call that breaks a cross-contract invariant usually lands on the *other* contract |
+
+### Two bugs this found in slithered itself
+
+Writing the control fixture was more productive than writing the broken ones.
+
+**Echidna falsified what was meant to be the clean control.** It was right: the fixture's
+`transferFrom` had no allowance check, so anyone could move the escrow's balance. slithered had
+not found it, and the reason was a real gap — the argument generator drew addresses only from the
+three sender accounts and the old single-contract address `addr(999)`. The address that mattered,
+the escrow's own, was unreachable. Seeding the generator with every deployed contract's address
+fixed it; `OpenAllowance.sol` now exists as its own case, and the fixture got the allowance check
+it was supposed to have.
+
+**`1e24` evaluated to zero.** `parse_num` handled decimal and hex and dropped scientific
+notation on the floor, so `if (amount > 1e24) return;` compared against zero and returned every
+time. Any guard written with a scientific-notation constant was silently inert — in the fixture
+and in any real contract. The lexer was already producing the right token; only the conversion
+was wrong.
+
+An argument-reuse heuristic was also tried — draw an argument from values seen earlier in the same
+sequence, so one amount threads through mint, deposit and withdraw. It made `OpenAllowance`
+*harder* to find, by displacing the targeted address and small-integer draws, and was removed.
+
+### Where echidna is still ahead
+
+`OpenAllowance` needs `--runs 3000 --seq 5` from slithered where echidna finds it at its default
+test limit. Echidna learns its argument dictionary from the corpus and from constants in the
+code; slithered draws from a fixed dictionary plus the deployed addresses. That is a search-quality
+gap, not an engine one — `slithered prove` finds the same violation immediately once the sequence
+is written down as a `check_` function.
+
+---
+
 ## 5. `prove` vs halmos
 
 ```
@@ -653,8 +728,11 @@ State these alongside the numbers:
   analysis across contracts and files. slithered parses one file. The speed difference is mostly
   that difference, not better engineering — and it is why `arbitrary-send-eth` and
   `controlled-array-length` are still narrower here.
-- **Neither `fuzz` nor `prove` models a second contract.** A reentrancy harness that needs an
-  attacker contract cannot be expressed, which is why reentrancy is a `detect` finding here.
+- **Deployment is inferred, not scripted.** Every contract in the file is deployed once and wired
+  by declared type. Two instances of one contract, or a system spread across several files,
+  cannot be expressed.
+- **Gas is not metered.** `transfer`/`send` are modelled as unable to call back and a low-level
+  `call` as able to; nothing finer. A receiver that reverts on 2300 gas is not modelled.
 - **`int256` is treated as unsigned** throughout the executing modes.
 - **The mutation corpus is written by the same author as the tool.** 1.00 robustness means
   every relocation *that was thought of* is caught. It is a regression gate against the specific

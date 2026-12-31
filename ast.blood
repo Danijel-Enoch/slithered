@@ -149,6 +149,9 @@ pub struct Unit {
     /// `CALL` as `.transfer(...)` but still takes a `(bool, bytes)` return from it, which real
     /// `transfer` cannot give.
     pub tuple_calls: Vec<u64>
+    /// Expression ids that were written `new X(...)`. The keyword is dropped from the tree, but
+    /// a deployment and the cast `X(addr)` parse identically and do not mean the same thing.
+    pub new_calls: Vec<u64>
 }
 
 /// Reads one statement out of a unit's arena.

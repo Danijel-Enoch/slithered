@@ -104,6 +104,19 @@ suppress a true finding.
 - **Full cross-file import resolution.** Large, and the single-file limitation is documented
   and understood.
 
+### Cross-contract invariants — done
+
+The interpreter now deploys every contract in a file at its own address with its own storage,
+runs external calls for real, and fires `receive`/`fallback` on a value transfer, so an invariant
+that reads two contracts can be falsified and an attacker contract can re-enter. `fuzz` drives the
+whole system, matching echidna's `allContracts`. Measured in `bench/compare_cross.py`: 4/4 against
+echidna's 4/4, and §4b of `BENCHMARKS.md` records the two bugs it exposed in slithered itself
+(unreachable contract addresses in the argument generator, and `1e24` evaluating to zero).
+
+Still open on this axis: deployment is inferred rather than scripted (one instance per contract,
+one file), and sequence search is weaker than echidna's because arguments come from a fixed
+dictionary rather than being learned from the corpus.
+
 ### Vyper module imports — the one known gap
 
 Vyper 0.4 modules (`from ..auth import access_control`, `uses: access_control`) are recorded but

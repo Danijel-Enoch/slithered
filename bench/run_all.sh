@@ -58,6 +58,12 @@ TEST_LIMIT="${TEST_LIMIT:-200000}" RUNS="${RUNS:-400}" python3 bench/compare_fuz
 
 echo
 echo "=============================================================="
+echo " 3b. fuzz vs echidna — invariants that span two contracts"
+echo "=============================================================="
+python3 bench/compare_cross.py
+
+echo
+echo "=============================================================="
 echo " 4. prove vs halmos"
 echo "=============================================================="
 python3 bench/compare_prove.py

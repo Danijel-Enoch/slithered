@@ -1,0 +1,3 @@
+# Echidna only calls functions outside the harness when told to; slithered drives the whole
+# deployed system by default, so this is what makes the comparison like-for-like.
+allContracts: true
