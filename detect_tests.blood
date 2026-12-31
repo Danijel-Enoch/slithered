@@ -1120,3 +1120,86 @@ contract C {
 """)
     assert !has_rule(names, "controlled-array-length")
 }
+
+test "a lock on every path to a helper protects the helper" {
+    // The endpoint's entry points are `nonReentrant` and the private worker carries no
+    // modifier of its own, so re-entry is already impossible.
+    let locked = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    mapping(uint256 => uint8) public status;
+    bool private _entered;
+    modifier nonReentrant() { require(!_entered); _entered = true; _; _entered = false; }
+    function run(uint256 id, address token) external nonReentrant { _work(id, token); }
+    function _work(uint256 id, address token) private {
+        uint8 s = status[id];
+        require(s == 1);
+        (bool ok, ) = token.call("");
+        require(ok);
+        status[id] = 2;
+    }
+}
+""")
+    assert !has_rule(locked, "reentrancy-no-eth")
+    // Without the lock the same helper is reported.
+    let open_helper = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    mapping(uint256 => uint8) public status;
+    function run(uint256 id, address token) external { _work(id, token); }
+    function _work(uint256 id, address token) private {
+        uint8 s = status[id];
+        require(s == 1);
+        (bool ok, ) = token.call("");
+        require(ok);
+        status[id] = 2;
+    }
+}
+""")
+    assert has_rule(open_helper, "reentrancy-no-eth")
+}
+
+test "a batch item only callable by the contract is not an entry point" {
+    let names = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    mapping(uint256 => uint8) public status;
+    bool private _entered;
+    modifier nonReentrant() { require(!_entered); _entered = true; _; _entered = false; }
+    function runBatch(uint256 id) external nonReentrant {
+        (bool ok, ) = address(this).call(abi.encodeCall(this.item, (id)));
+        require(ok);
+    }
+    function item(uint256 id) external {
+        require(msg.sender == address(this), "self");
+        _work(id);
+    }
+    function _work(uint256 id) private {
+        uint8 s = status[id];
+        require(s == 1);
+        (bool ok, ) = address(uint160(id)).call("");
+        require(ok);
+        status[id] = 2;
+    }
+}
+""")
+    assert !has_rule(names, "reentrancy-no-eth")
+}
+
+test "a role-gated append is not something anyone can grow" {
+    let gated = rules_of("""
+pragma solidity 0.8.22;
+contract C {
+    address public editor;
+    uint16[] public addedChains;
+    mapping(uint16 => bool) public known;
+    modifier onlyEditor() { require(msg.sender == editor, "auth"); _; }
+    function upsertChain(uint16 chainId) external onlyEditor {
+        addedChains.push(chainId);
+        known[chainId] = true;
+    }
+    function sweep() external { for (uint256 i = 0; i < addedChains.length; i++) { known[addedChains[i]] = false; } }
+}
+""")
+    assert !has_rule(gated, "unbounded-array-growth")
+}

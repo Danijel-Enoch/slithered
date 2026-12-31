@@ -214,6 +214,41 @@ priv fn contract(
         if !grew { break }
         continue(round + 1)
     }
+    // A private helper whose every in-contract caller holds a reentrancy lock cannot be
+    // re-entered either, even though it carries no modifier of its own.
+    let protected: Vec<str> = []
+    for i in 0..c.funcs.len() {
+        if i >= flows.len() { break }
+        let f = c.funcs[i]
+        if has_modifier_like(f, "nonreentrant") || reentrancy_locked(u, c, f, flows[i]) {
+            protected.push(f.name.clone())
+        }
+    }
+    loop (round: u64 = 0) {
+        if round >= 3 { break }
+        let grew = false
+        for i in 0..c.funcs.len() {
+            if i >= flows.len() { break }
+            let f = c.funcs[i]
+            if f.name == "" || seen_name(protected, f.name) { continue }
+            // A function that only accepts a call from the contract itself cannot be the
+            // start of a re-entrant sequence: every way in goes through a real entry point,
+            // and those hold the lock. The dispatch is often an encoded `address(this).call`,
+            // so the caller search cannot see it.
+            if self_call_only(u, c, flows[i]) && protected.len() > 0 {
+                protected.push(f.name.clone())
+                grew = true
+                continue
+            }
+            if is_exposed(f) { continue }
+            if every_caller_protected(c, flows, protected, f.name, i) {
+                protected.push(f.name.clone())
+                grew = true
+            }
+        }
+        if !grew { break }
+        continue(round + 1)
+    }
     let storage_flows = slithered.taint.storage_flows(u, c)
     // What each function does including everything it calls, so a bug laundered into a helper
     // is still the caller's bug.
@@ -226,12 +261,12 @@ priv fn contract(
     for i in 0..own.funcs.len() {
         if i >= flows.len() { break }
         let env = slithered.taint.Env.of(u, c, c.funcs[i], unprotected, storage_flows, returns)
-        func(u, c, c.funcs[i], flows[i], env, summaries, reachable, mut out)
+        func(u, c, c.funcs[i], flows[i], env, summaries, reachable, protected, mut out)
     }
     check_state_vars(u, c, own, ci, fulls, all_flows, flows, mut out)
     check_shadowed_state(u, own, mut out)
     check_read_only_reentrancy(u, c, own, flows, summaries, mut out)
-    check_cross_function_reentrancy(u, c, own, flows, summaries, mut out)
+    check_cross_function_reentrancy(u, c, own, flows, summaries, protected, mut out)
     check_dead_code(u, c, own, flows, mut out)
     check_unused_declarations(c, own, flows, mut out)
     check_locked_ether(u, c, own, flows, mut out)
@@ -552,16 +587,19 @@ priv fn func(
     env: slithered.taint.Env,
     summaries: Vec<slithered.summary.Summary>,
     reachable: Vec<str>,
+    protected: Vec<str>,
     mut out: Vec<Finding>,
 ) {
     if !f.has_body { return }
+    // Nothing can re-enter a function held behind a lock on every path to it.
+    let locked = seen_name(protected, f.name)
     let ctx = Ctx { contract: c.name.clone(), element: f.name.clone() }
     let own_summary = slithered.summary.index_of(c, f.name)
     let guarded = has_access_control(u, c, f, fl)
         || (own_summary is .Some(si) && si < summaries.len() && summaries[si].sender_guard)
     let exposed = (is_exposed(f) || seen_name(reachable, f.name)) && !f.is_modifier
 
-    check_reentrancy(u, c, f, fl, summaries, ctx, mut out)
+    if !locked { check_reentrancy(u, c, f, fl, summaries, ctx, mut out) }
     check_calls(u, c, f, fl, env, summaries, ctx, guarded, exposed, mut out)
     check_ignored_results(u, fl, ctx, mut out)
     check_origin(fl, ctx, f, mut out)
@@ -587,7 +625,7 @@ priv fn func(
     check_message_replay(u, c, f, fl, ctx, exposed, mut out)
     check_snapshot_voting(u, c, f, fl, ctx, mut out)
     check_ownership_handover(u, c, f, fl, ctx, guarded, exposed, mut out)
-    check_unbounded_growth(u, c, f, fl, env, ctx, exposed, mut out)
+    check_unbounded_growth(u, c, f, fl, env, ctx, exposed, guarded, mut out)
     check_gas_stipend(u, f, fl, ctx, mut out)
     check_block_duration(u, c, f, fl, ctx, mut out)
     check_storage_pointer(u, f, ctx, mut out)
@@ -792,6 +830,45 @@ priv fn reentrancy_locked(
                 let flag: str = inner.writes[w].name
                 if is_state(c, flag) && mentions_name(guard_text, flag) { return true }
             }
+        }
+    }
+    false
+}
+
+/// True when at least one sibling calls `name` and every one of them is already protected.
+priv fn every_caller_protected(
+    c: slithered.ast.Contract,
+    flows: Vec<slithered.flow.Flow>,
+    protected: Vec<str>,
+    name: str,
+    self_at: u64,
+) -> bool {
+    let callers: u64 = 0
+    for j in 0..c.funcs.len() {
+        if j == self_at || j >= flows.len() { continue }
+        if !slithered.flow.Flow.calls_name(flows[j], name) { continue }
+        callers += 1
+        if !seen_name(protected, c.funcs[j].name) { return false }
+    }
+    callers > 0
+}
+
+/// An external function that only accepts a call from the contract itself is not an entry
+/// point: `require(msg.sender == address(this))`, the batch-item idiom.
+priv fn self_call_only(
+    u: slithered.ast.Unit,
+    c: slithered.ast.Contract,
+    fl: slithered.flow.Flow,
+) -> bool {
+    for i in 0..fl.checks.len() {
+        let text = slithered.ast.Unit.text_of(u, fl.checks[i])
+        if text.contains("address(this)") && text.contains("Sender") { return true }
+        if text.contains("address(this)") && text.contains("msg.sender") { return true }
+    }
+    for i in 0..fl.expr_ids.len() {
+        let text = slithered.ast.Unit.text_of(u, fl.expr_ids[i])
+        if text.contains("address(this)") && (text.contains("Sender") || text.contains("msg.sender")) {
+            return true
         }
     }
     false
@@ -1332,9 +1409,10 @@ priv fn check_unbounded_growth(
     env: slithered.taint.Env,
     ctx: Ctx,
     exposed: bool,
+    guarded: bool,
     mut out: Vec<Finding>,
 ) {
-    if !exposed { return }
+    if !exposed || guarded { return }
     for k in 0..fl.calls.len() {
         let call = fl.calls[k]
         if call.name != "push" || call.base == "" { continue }
@@ -1693,6 +1771,7 @@ priv fn check_cross_function_reentrancy(
     own: slithered.ast.Contract,
     flows: Vec<slithered.flow.Flow>,
     summaries: Vec<slithered.summary.Summary>,
+    protected: Vec<str>,
     mut out: Vec<Finding>,
 ) {
     for i in 0..own.funcs.len() {
@@ -1700,6 +1779,7 @@ priv fn check_cross_function_reentrancy(
         let f = own.funcs[i]
         if !is_exposed(f) || f.is_modifier { continue }
         let fl = flows[i]
+        if seen_name(protected, f.name) { continue }
         if has_modifier_like(f, "nonreentrant") || reentrancy_locked(u, c, f, fl) { continue }
         for k in 0..fl.calls.len() {
             let call = fl.calls[k]

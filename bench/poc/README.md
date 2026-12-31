@@ -112,7 +112,9 @@ one is still reported. A test pins both directions.
 | H9 deposit-address hijack | **Confirmed High.** Found by `prove` from a stated invariant; invisible to `detect` and to Slither. |
 | Fee payout double credit | **Confirmed, Medium.** Reachable without a hostile token; needs a privileged role to extract. The reported rule name was wrong. |
 | `RepeatCallGuard` equality | **False positive.** Disproved, and the rule fixed. |
-| `unbounded-array-growth` on `upsertChain` | **Not decided here.** The impact is gas exhaustion, and `prove` does not model gas, so no PoC can settle it. Reasoning only. |
+| `unbounded-array-growth` on `upsertChain` | **False positive.** `upsertChain` is `onlyRole(EDITOR_ROLE)`, so "anyone can grow it" is simply untrue. The rule now requires the appending function to be unguarded. |
+| `reentrancy-no-eth` on `ZipperEndpoint._executeRequest`, `_fulfillWithdrawRequest` | **False positives.** Every path in is `nonReentrant` — the private workers carry no modifier of their own, and `executeRequestBatchItem` only accepts `msg.sender == address(this)`. Locks now propagate to helpers whose every caller holds one, and a self-call-only function is treated as unable to start a re-entrant sequence. |
+| `reentrancy-*` on `ZipperFactoryVault.createVault`, `ZipperFactoryKey.retireDepositAddress` | **Still reported, judged false.** The "external call" is `chain.validateEncodedAddress(...)` — a `view` on a trusted sibling factory, not a re-entry vector. slithered cannot tell a trusted protocol contract from a stranger's address, so these stay on the list; they are the clearest remaining limitation on this target. |
 
 The general lesson: a static finding names a *shape*. Turning it into a `check_*` invariant is
 what decides whether the shape is reachable, and twice here it changed the answer — once by
