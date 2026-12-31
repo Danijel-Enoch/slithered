@@ -41,11 +41,11 @@ contract C {
     let w = pick(pair.0, pair.1, "withdraw")
     assert w.external_call
     assert w.sends_value
-    assert Summary.writes_state(w, "bal")
+    assert has_text(w.writes, "bal")
     // The helper itself reports only its own work.
     let z = pick(pair.0, pair.1, "_zero")
     assert !z.external_call
-    assert Summary.writes_state(z, "bal")
+    assert has_text(z.writes, "bal")
 }
 
 test "a guard in a helper counts for the caller" {
@@ -104,8 +104,8 @@ contract C {
     function b() public { n += 2; a(); }
 }
 """)
-    assert Summary.writes_state(pick(pair.0, pair.1, "a"), "n")
-    assert Summary.writes_state(pick(pair.0, pair.1, "b"), "n")
+    assert has_text(pick(pair.0, pair.1, "a").writes, "n")
+    assert has_text(pick(pair.0, pair.1, "b").writes, "n")
 }
 
 test "a call through an interface is external, not a sibling" {
@@ -122,5 +122,5 @@ contract C {
     // `other.poke()` leaves the contract even though a local `poke` exists.
     let go = pick(pair.0, pair.1, "go")
     assert go.external_call
-    assert !Summary.writes_state(go, "n")
+    assert !has_text(go.writes, "n")
 }

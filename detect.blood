@@ -204,8 +204,8 @@ priv fn contract(
             for k in 0..flows[i].calls.len() {
                 let call = flows[i].calls[k]
                 if call.base != "" { continue }
-                let .Some(ci) = slithered.summary.index_of(c, call.name) else { continue }
-                if has_access_control(u, c, c.funcs[ci], flows[ci]) { continue }
+                let .Some(callee) = slithered.summary.index_of(c, call.name) else { continue }
+                if has_access_control(u, c, c.funcs[callee], flows[callee]) { continue }
                 if seen_name(reachable, call.name) { continue }
                 reachable.push(call.name.clone())
                 grew = true

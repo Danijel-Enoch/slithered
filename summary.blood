@@ -200,6 +200,3 @@ pub fn has_text(xs: Vec<str>, needle: str) -> bool {
     }
     false
 }
-
-/// State the function writes, directly or through anything it calls.
-pub fn Summary.writes_state(s: Summary, name: str) -> bool { has_text(s.writes, name) }
