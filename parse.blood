@@ -8,6 +8,7 @@ pub struct Parser {
     priv stmts: Vec<slithered.ast.Stmt>
     priv notes: Vec<str>
     priv library_types: Vec<str>
+    priv tuple_calls: Vec<u64>
 }
 
 priv fn is_at(p: Parser, s: str) -> bool { p.toks[p.at].text == s }
@@ -862,6 +863,7 @@ priv fn parse_tuple_decl(mut p: Parser, line: u64) -> u64 {
     let _ = eat(mut p, ")")
     let _ = eat(mut p, "=")
     let value = parse_expr(mut p)
+    if names.len() > 1 { p.tuple_calls.push(value) }
     let first: Option<u64> = .Some(value)
     let head_name = if names.len() > 0 { names[0].clone() } else { "_" }
     let head_ty = if types.len() > 0 { types[0].clone() } else { "" }
@@ -1172,6 +1174,7 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         stmts: [],
         notes: [],
         library_types: [],
+        tuple_calls: [],
     }
     let contracts: Vec<slithered.ast.Contract> = []
     let pragma = ""
@@ -1251,5 +1254,6 @@ pub fn file(path: str, src: str) -> slithered.ast.Unit {
         stmts: std.mem.take(mut p.stmts),
         notes: std.mem.take(mut p.notes),
         library_types: std.mem.take(mut p.library_types),
+        tuple_calls: std.mem.take(mut p.tuple_calls),
     }
 }

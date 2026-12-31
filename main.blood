@@ -11,7 +11,9 @@ usage:
   slithered prove <path...> [options]          symbolic checking, like halmos
   slithered all <path...> [options]            all three
 
-A path is a .sol file or a directory, which is searched for .sol files.
+A path is a .sol file, a directory searched for .sol files, a file holding EVM
+bytecode as hex, or a deployed contract address. Bytecode and addresses are
+decompiled with heimdall first; the findings then carry a note saying so.
   slithered detectors                          list every detector
   slithered version
 
@@ -26,6 +28,8 @@ shared options:
                          Pass your own list to override it.
 
 detect options:
+  --rpc-url <url>        RPC endpoint for fetching a deployed contract's bytecode
+  --keep-decompiled <d>  write heimdall's output to <d> instead of a temporary
   --verify               re-run each finding's function through the symbolic
                          executor and lower the confidence of findings on lines
                          no explored path reaches
@@ -67,6 +71,8 @@ priv struct Config {
     priv quiet: bool
     priv verify: bool
     priv exclude_paths: Vec<str>
+    priv rpc_url: str
+    priv keep_decompiled: str
     priv error: str
 }
 
@@ -88,6 +94,8 @@ priv fn Config.empty() -> Config {
         probes: 512,
         quiet: false,
         verify: false,
+        rpc_url: "",
+        keep_decompiled: "",
         exclude_paths: [
             "node_modules",
             "lib/forge-std",
@@ -143,7 +151,8 @@ priv fn parse_args(args: Vec<str>) -> Config {
                 break
             },
             "--contract" | "--min" | "--fail-on" | "--exclude" | "--runs" | "--seq"
-            | "--seed" | "--max-paths" | "--probes" | "--exclude-path" => {
+            | "--seed" | "--max-paths" | "--probes" | "--exclude-path" | "--rpc-url"
+            | "--keep-decompiled" => {
                 if next == "" {
                     cfg.error = "$arg needs a value"
                     break
@@ -173,6 +182,8 @@ priv fn take_option(mut cfg: Config, name: str, value: str) {
         "--contract" => cfg.contract = value.clone(),
         "--exclude" => cfg.exclude = value.split(","),
         "--exclude-path" => cfg.exclude_paths = value.split(","),
+        "--rpc-url" => cfg.rpc_url = value.clone(),
+        "--keep-decompiled" => cfg.keep_decompiled = value.clone(),
         "--runs" => cfg.runs = std.num.parse_u64(value) ?? 200,
         "--seq" => cfg.seq = std.num.parse_u64(value) ?? 100,
         "--seed" => cfg.seed = std.num.parse_u64(value) ?? 0,
@@ -196,7 +207,10 @@ priv fn take_option(mut cfg: Config, name: str, value: str) {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError }
+{
     let cfg = parse_args(std.os.args())
     if cfg.error != "" {
         std.sys.Stdio.eprintln("slithered: ${cfg.error}")
@@ -229,14 +243,38 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std
     }
     let sources: Vec<str> = []
     let unreadable = false
+    let decompiled: Vec<str> = []
     for i in 0..cfg.files.len() {
         let given: str = cfg.files[i]
+        // A deployed address never names a file, so settle that before touching the disk.
+        if slithered.bytecode.looks_like_address(given) {
+            let got = recover(cfg, given, mut decompiled)
+            if got == "" {
+                unreadable = true
+                continue
+            }
+            sources.push(got)
+            continue
+        }
         let kind = std.sys.Fs.lstat(given) catch {
             std.sys.IoError { path: p, kind } => {
                 std.sys.Stdio.eprintln("slithered: cannot read $p")
                 unreadable = true
                 continue
             },
+        }
+        // A file of hex is bytecode, whatever it is called.
+        if !given.ends_with(".sol") && !(kind.kind is .Dir) {
+            let head = std.sys.Fs.read_text(given) ?? ""
+            if slithered.bytecode.looks_like_bytecode(head) {
+                let got = recover(cfg, given, mut decompiled)
+                if got == "" {
+                    unreadable = true
+                    continue
+                }
+                sources.push(got)
+                continue
+            }
         }
         if kind.kind is .Dir {
             // Exclusions are matched below the directory the caller named, not against the
@@ -396,6 +434,50 @@ priv fn targetable(cfg: Config, c: slithered.ast.Contract) -> bool {
     if c.kind == "interface" || c.kind == "file" { return false }
     if cfg.contract == "" { return true }
     c.name == cfg.contract
+}
+
+/// Runs heimdall over a bytecode or address target and returns the path of the Solidity it
+/// recovered, or "" when it could not be recovered.
+priv fn recover(
+    cfg: Config,
+    target: str,
+    mut decompiled: Vec<str>,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let out_dir = if cfg.keep_decompiled != "" {
+        cfg.keep_decompiled.clone()
+    } else {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        std.path.join(base, "slithered-decompiled")
+    }
+    let got = slithered.bytecode.decompile(target, out_dir, cfg.rpc_url) catch {
+        slithered.bytecode.Missing {} => {
+            std.sys.Stdio.eprintln(
+                "slithered: `$target` is bytecode, which needs heimdall to decompile first.",
+            )
+            std.sys.Stdio.eprintln(
+                "  install it with: curl -L https://raw.githubusercontent.com/Jon-Becker/heimdall-rs/main/bifrost/bifrost | bash && bifrost",
+            )
+            return ""
+        },
+        slithered.bytecode.Refused { detail } => {
+            std.sys.Stdio.eprintln("slithered: heimdall refused `$target`:")
+            std.sys.Stdio.eprintln(detail.trim())
+            return ""
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("slithered: cannot read heimdall's output at $path")
+            return ""
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("slithered: heimdall's output is not valid UTF-8")
+            return ""
+        },
+    }
+    decompiled.push(got.path.clone())
+    for i in 0..got.notes.len() {
+        std.sys.Stdio.eprintln("note: ${got.notes[i]}")
+    }
+    got.path
 }
 
 /// Collects every `.sol` file under a directory, skipping excluded paths.

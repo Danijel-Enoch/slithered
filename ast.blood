@@ -136,6 +136,10 @@ pub struct Unit {
     /// Types with library functions attached by a `using L for T` directive. A method call on
     /// one of these runs in this contract's own context.
     pub library_types: Vec<str>
+    /// Calls whose result was destructured into more than one value. A decompiler writes a raw
+    /// `CALL` as `.transfer(...)` but still takes a `(bool, bytes)` return from it, which real
+    /// `transfer` cannot give.
+    pub tuple_calls: Vec<u64>
 }
 
 /// Reads one statement out of a unit's arena.

@@ -1,0 +1,89 @@
+namespace slithered.bytecode
+
+/// Where a decompiled contract came from, so findings can be labelled honestly.
+pub struct Decompiled {
+    pub source: str
+    pub path: str
+    pub notes: Vec<str>
+}
+
+/// True when the text is EVM bytecode rather than Solidity: a run of hex digits, optionally
+/// `0x`-prefixed, long enough to be a contract.
+pub fn looks_like_bytecode(text: str) -> bool {
+    let body = text.trim()
+    let start = if body.starts_with("0x") || body.starts_with("0X") { 2 } else { 0 }
+    if body.len() - start < 64 { return false }
+    for i in start..body.len() {
+        let c: u8 = body.byte(i)
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+/// True when the argument names a deployed contract rather than a file: an address, or an
+/// ENS name that heimdall can resolve.
+pub fn looks_like_address(text: str) -> bool {
+    let body = text.trim()
+    if body.ends_with(".eth") { return true }
+    if !body.starts_with("0x") || body.len() != 42 { return false }
+    for i in 2..body.len() {
+        let c: u8 = body.byte(i)
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+/// Runs heimdall over a target and returns the Solidity it recovered.
+///
+/// slithered does not decompile; it reads what a decompiler produces. heimdall traces the EVM
+/// opcodes and emits Solidity that may not compile, which is fine here because slithered parses
+/// rather than compiles.
+pub fn decompile(
+    target: str,
+    out_dir: str,
+    rpc_url: str,
+) -> Decompiled needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Missing, Refused, std.Malformed } {
+    let args: Vec<str> = ["decompile", target.clone(), "--include-sol", "-d", "-o", out_dir.clone()]
+    if rpc_url != "" {
+        args.push("--rpc-url")
+        args.push(rpc_url.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "heimdall",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .NotFound { fail Missing {} }
+            fail std.sys.IoError { path, kind }
+        },
+        std.sys.Nonzero { output } => {
+            // heimdall refuses empty or self-destructed bytecode, among others; its own
+            // message is the useful one, so carry it through rather than paraphrase.
+            fail Refused { detail: output.stderr.clone() }
+        },
+    }
+    let _ = out
+    let path = std.path.join(out_dir, "decompiled.sol")
+    let source = std.sys.Fs.read_text(path)?
+    let notes: Vec<str> = [
+        "source recovered by heimdall from bytecode: names, types and control flow are inferred",
+    ]
+    Decompiled { source, path, notes }
+}
+
+/// heimdall was not found on PATH.
+@derive(Copy)
+pub struct Missing {}
+
+/// heimdall ran and refused the target, carrying its own explanation.
+pub struct Refused {
+    pub detail: str
+}

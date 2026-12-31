@@ -11,6 +11,8 @@ pub struct Call {
     pub in_loop: bool
     pub order: u64
     pub result_used: bool
+    /// The result was destructured into more than one value.
+    pub returns_tuple: bool
 }
 
 /// One write to a variable or storage slot.
@@ -86,7 +88,13 @@ pub fn Call.is_external(c: Call) -> bool {
 }
 
 /// `transfer` and `send` forward only 2300 gas, so a re-entrant callee can do almost nothing.
-pub fn Call.gas_capped(c: Call) -> bool { c.name == "transfer" || c.name == "send" }
+/// A decompiler renders a raw `CALL` carrying value as `.transfer(...)` but destructures a
+/// `(bool, bytes)` return from it, which real `transfer` cannot produce. When that shape shows
+/// up the call forwards all the gas after all.
+pub fn Call.gas_capped(c: Call) -> bool {
+    if c.name != "transfer" && c.name != "send" { return false }
+    !c.returns_tuple
+}
 
 /// A call that moves ether out.
 pub fn Call.sends_value(c: Call) -> bool {
@@ -313,9 +321,17 @@ priv fn walk_expr(u: slithered.ast.Unit, id: u64, mut fl: Flow, in_loop: bool, u
                 in_loop,
                 order,
                 result_used: used,
+                returns_tuple: has_id(u.tuple_calls, id),
             })
         },
     }
+}
+
+priv fn has_id(ids: Vec<u64>, id: u64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
 }
 
 priv fn opts_have(opts: Vec<str>, key: str) -> bool {

@@ -2925,12 +2925,13 @@ priv fn field_part(target: str) -> str {
     out
 }
 
-/// True when the value is something the caller handed over, or a plain constant.
+/// True when the value is something the caller handed over, or a plain constant. A decompiler
+/// never writes a bare argument -- `owner = address(arg0) | uint96(owner)` is how it renders a
+/// plain store -- so it is enough that the parameter appears, given the assignment replaces
+/// rather than accrues.
 priv fn stores_a_given_value(f: slithered.ast.Func, value: str) -> bool {
     if value == "" { return true }
-    for i in 0..f.params.len() {
-        if f.params[i].name != "" && f.params[i].name == value { return true }
-    }
+    if mentions_any_param(f, value) { return true }
     if value == "true" || value == "false" || value == "address(0)" { return true }
     if value == "msg.sender" { return true }
     is_all_digits_text(value)
